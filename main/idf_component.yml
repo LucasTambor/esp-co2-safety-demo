@@ -1,0 +1,4 @@
+dependencies:
+  idf: "=6.2"
+  espressif/esp-bist:
+    version: "==2.0.0-rc.1"
