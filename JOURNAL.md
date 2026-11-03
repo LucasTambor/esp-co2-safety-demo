@@ -145,6 +145,17 @@
   1. Enabled `CONFIG_CODEC_DUMMY_SUPPORT=y` and `CONFIG_CODEC_DATA_ADC_SUPPORT=y` in `sdkconfig.defaults`.
   2. Added `idf_build_set_property(COMPILE_DEFINITIONS "SOC_ADC_MAX_CHANNEL_NUM=6" APPEND)` and `idf_build_set_property(C_COMPILE_OPTIONS "-DSOC_ADC_CHANNEL_NUM(u)=6" APPEND)` in the top-level `CMakeLists.txt` (ESP32-C5 `ADC1` has 6 channels).
 
+### [ISS-015] Cold-Start BME690 MOX Resistance (`~2.5 MOhm`) Poisoning Clean-Air Baseline (`eCO2 = 3792 ppm` in Clean Air)
+- **Iteration**: Post-Iteration 5 Refinement (Observed in `terminals/3.txt` lines 9974–10025)
+- **Symptom**: Immediately after boot in normal room air, Sample #2 reported `eCO2=3792 ppm ... Gas=52405 Ohm (base=2505350)` and tripped `CO2_ALARM`.
+- **Root Cause**:
+  1. On the first forced-mode pulse after `bme69x_soft_reset()`, the MOX hotplate is still cold, so `data.gas_resistance` reads `~2.5 MOhm` (`2,505,350 Ohm`).
+  2. Although `s_warmup_discard_remaining` masked the `HEAT_STAB` fault bit during warmup, `co2_sensor_service()` still passed that unheated `2.5 MOhm` sample into `compute_eco2_and_iaq()`, which seeded `gas_baseline_ohm = 2,505,350 Ohm`!
+  3. On Sample #2, once the hotplate reached `320 C`, the true clean-air resistance was `~52–83 kOhm`. Because `gas_baseline_ohm` was poisoned at `2.5 MOhm`, `ratio = 52,405 / 2,505,350 = 0.02` (clamped to `0.05`), producing a false `3792 ppm` reading.
+- **Fix / Rule**:
+  1. In `co2_sensor_service()` (`main/co2_sensor.c`), completely skip `compute_eco2_and_iaq()` while `s_warmup_discard_remaining > 0` (`BME690_WARMUP_DISCARD_PULSES = 3` at a fast `180 ms` warmup interval), keeping `eco2_ppm = 400` and `gas_baseline_ohm = 0` until the hotplate has completed 3 full `320 C` heating pulses.
+  2. Seed `gas_baseline_ohm` and `s_ref_hum_rh` only on the first post-warmup thermally-stabilized sample (`~55–85 kOhm`), and compute humidity compensation relative to `s_ref_hum_rh` (`hum_rh - s_ref_hum_rh`) with a 4% clean-air deadband (`ratio >= 0.96 -> 400 ppm`).
+
 ---
 
 ## 3. Hardware Pinout & Resource Allocation Reference (ESP-SensairShuttle)

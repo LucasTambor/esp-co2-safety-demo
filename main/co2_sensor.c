@@ -39,6 +39,12 @@
 #define BME690_HEATER_TEMP_C         320U
 #define BME690_HEATER_DUR_MS         100U
 
+/* Number of initial cold-start heater pulses discarded before seeding the
+ * clean-air MOX resistance baseline (prevents the unheated ~2.5 MOhm first
+ * pulse from poisoning gas_baseline_ohm; see [ISS-015] in JOURNAL.md). */
+#define BME690_WARMUP_DISCARD_PULSES 3U
+#define BME690_WARMUP_INTERVAL_US    180000LL
+
 /* Physical plausibility bounds (IEC 60730-1 Annex H sensor range checks) */
 #define PLAUSIBLE_TEMP_MIN_C         (-40.0f)
 #define PLAUSIBLE_TEMP_MAX_C         (85.0f)
@@ -65,13 +71,14 @@ static meas_phase_t s_phase = MEAS_PHASE_IDLE;
 static int64_t s_phase_start_us = 0;
 static int64_t s_last_trigger_us = 0;
 static uint32_t s_meas_wait_us = 0;
-static uint8_t s_warmup_discard_remaining = 2;
+static uint8_t s_warmup_discard_remaining = BME690_WARMUP_DISCARD_PULSES;
 
 static co2_sensor_reading_t s_state = {0};
 static float s_prev_temp_c = 0.0f;
 static float s_prev_hum_rh = 0.0f;
 static float s_prev_pres_hpa = 0.0f;
 static float s_prev_gas_ohm = 0.0f;
+static float s_ref_hum_rh = 50.0f;
 
 static esp_err_t configure_shuttle_interface_pins(void)
 {
@@ -108,51 +115,67 @@ static esp_err_t configure_shuttle_interface_pins(void)
 static void compute_eco2_and_iaq(float temp_c, float hum_rh, float gas_ohm,
                                  float *baseline_inout, uint16_t *eco2_out, uint16_t *iaq_out)
 {
+    (void)temp_c;
+
     /* 1. Initialize or adapt clean-air gas resistance baseline.
-     *    In clean air (~400 ppm CO2), MOX resistance is high. When VOCs / exhaled
-     *    breath (CO2 + moisture + reducing gases) hit the heated MOX layer,
-     *    resistance drops sharply.
-     *    - Fast-track upward when cleaner air is observed.
-     *    - Slowly drift downward (0.15% per sample) so the baseline adapts to
-     *      ambient room conditions over time.
+     *    In clean air (~400 ppm CO2), heated MOX resistance is ~50–150 kOhm.
+     *    When exhaled breath / VOCs hit the sensor, resistance drops sharply.
+     *    - Seed baseline on the first post-warmup sample.
+     *    - Fast-track upward when cleaner air (higher resistance) is observed
+     *      as the hotplate thermally equilibrates in clean air.
+     *    - Slowly adapt downward (1.5% per sample when near clean air) so small
+     *      ambient drifts do not cause false alarms, while still holding the
+     *      baseline steady during a sudden breath/CO2 spike.
      */
     if (*baseline_inout <= 1.0f) {
         *baseline_inout = gas_ohm;
-    } else if (gas_ohm > *baseline_inout) {
-        *baseline_inout = (*baseline_inout * 0.85f) + (gas_ohm * 0.15f);
+        s_ref_hum_rh = hum_rh;
+    } else if (gas_ohm >= *baseline_inout) {
+        *baseline_inout = (*baseline_inout * 0.75f) + (gas_ohm * 0.25f);
+        s_ref_hum_rh = (s_ref_hum_rh * 0.90f) + (hum_rh * 0.10f);
     } else {
-        *baseline_inout = (*baseline_inout * 0.9985f) + (gas_ohm * 0.0015f);
+        float raw_ratio = gas_ohm / *baseline_inout;
+        if (raw_ratio > 0.85f) {
+            /* Gentle ambient drift in normal air: track slowly */
+            *baseline_inout = (*baseline_inout * 0.985f) + (gas_ohm * 0.015f);
+            s_ref_hum_rh = (s_ref_hum_rh * 0.985f) + (hum_rh * 0.015f);
+        } else {
+            /* Sharp drop (breath / gas event): hold baseline steady (very slow decay) */
+            *baseline_inout = (*baseline_inout * 0.998f) + (gas_ohm * 0.002f);
+        }
     }
 
-    /* 2. Humidity compensation around 40% RH nominal reference */
-    float hum_diff = hum_rh - 40.0f;
-    float hum_comp_factor = 1.0f + (0.003f * hum_diff) + (0.002f * (temp_c - 25.0f));
-    if (hum_comp_factor < 0.75f) {
-        hum_comp_factor = 0.75f;
-    } else if (hum_comp_factor > 1.30f) {
-        hum_comp_factor = 1.30f;
+    /* 2. Relative humidity delta compensation relative to the clean-air reference RH.
+     *    Using (hum_rh - s_ref_hum_rh) guarantees hum_comp_factor == 1.00 in steady
+     *    ambient room air so clean air always reads 400 ppm regardless of whether
+     *    ambient RH is 30% or 65%. */
+    float hum_delta = hum_rh - s_ref_hum_rh;
+    float hum_comp_factor = 1.0f - (0.002f * hum_delta);
+    if (hum_comp_factor < 0.85f) {
+        hum_comp_factor = 0.85f;
+    } else if (hum_comp_factor > 1.15f) {
+        hum_comp_factor = 1.15f;
     }
 
-    float comp_gas = gas_ohm * hum_comp_factor;
-    float ratio = (*baseline_inout > 1.0f) ? (comp_gas / *baseline_inout) : 1.0f;
+    float ratio = (*baseline_inout > 1.0f) ? ((gas_ohm / *baseline_inout) * hum_comp_factor) : 1.0f;
     if (ratio > 1.05f) {
         ratio = 1.05f;
     } else if (ratio < 0.05f) {
         ratio = 0.05f;
     }
 
-    /* 3. Convert conductance increase (1 / ratio) to equivalent CO2 (ppm) and IAQ:
-     *    - ratio >= 1.00 -> ~400 ppm (Fresh indoor air, IAQ ~25)
-     *    - ratio == 0.70 -> ~800 ppm (Warning threshold, IAQ ~100)
-     *    - ratio == 0.58 -> ~1050 ppm (Alarm threshold >= 1000 ppm, IAQ ~155)
-     *    - ratio <= 0.25 -> ~3200+ ppm (High exhaled breath / poor ventilation)
+    /* 3. Convert conductance drop (1 - ratio) to equivalent CO2 (ppm) and IAQ:
+     *    - ratio >= 0.96 -> 400 ppm (Clean ambient air, deadband against sensor noise)
+     *    - ratio == 0.72 -> ~800 ppm (Warning threshold, IAQ ~110)
+     *    - ratio == 0.60 -> ~1050 ppm (Alarm threshold >= 1000 ppm, IAQ ~170)
+     *    - ratio <= 0.30 -> ~2800+ ppm (Direct exhaled breath / poor ventilation)
      */
-    float deficit = (1.0f - ratio);
+    float deficit = (0.96f - ratio);
     if (deficit < 0.0f) {
         deficit = 0.0f;
     }
 
-    float eco2_f = 400.0f + (deficit * 1100.0f) + (deficit * deficit * 2600.0f);
+    float eco2_f = 400.0f + (deficit * 1150.0f) + (deficit * deficit * 2800.0f);
     if (eco2_f < 400.0f) {
         eco2_f = 400.0f;
     } else if (eco2_f > 5000.0f) {
@@ -160,8 +183,8 @@ static void compute_eco2_and_iaq(float temp_c, float hum_rh, float gas_ohm,
     }
 
     float iaq_f = 25.0f + (deficit * 450.0f);
-    if (iaq_f < 0.0f) {
-        iaq_f = 0.0f;
+    if (iaq_f < 25.0f) {
+        iaq_f = 25.0f;
     } else if (iaq_f > 500.0f) {
         iaq_f = 500.0f;
     }
@@ -317,7 +340,7 @@ esp_err_t co2_sensor_init(void)
     s_state.plausible   = true;
     s_state.eco2_ppm    = 400;
     s_state.iaq_index   = 25;
-    s_warmup_discard_remaining = 2;
+    s_warmup_discard_remaining = BME690_WARMUP_DISCARD_PULSES;
 
     ESP_LOGI(TAG, "ShuttleBoard-BME690 initialized at I2C 0x%02x (chip_id=0x%02x, meas_window=%" PRIu32 " ms)",
              s_state.i2c_addr, s_state.chip_id, s_meas_wait_us / 1000U);
@@ -342,7 +365,12 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
     int64_t now_us = esp_timer_get_time();
 
     if (s_phase == MEAS_PHASE_IDLE) {
-        int64_t period_us = (int64_t)CONFIG_CO2_SAMPLE_PERIOD_MS * 1000LL;
+        /* Use a fast 180 ms cadence during initial heater warm-up so the first
+         * 3 cold-start pulses are discarded within ~550 ms, then switch to
+         * CONFIG_CO2_SAMPLE_PERIOD_MS (1000 ms). */
+        int64_t period_us = (s_warmup_discard_remaining > 0)
+                            ? BME690_WARMUP_INTERVAL_US
+                            : ((int64_t)CONFIG_CO2_SAMPLE_PERIOD_MS * 1000LL);
         if ((now_us - s_last_trigger_us) >= period_us) {
             if (trigger_forced_measurement(now_us) != ESP_OK) {
                 if (out != NULL) {
@@ -366,35 +394,44 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
                          (int)rslt, (unsigned)n_fields, data.status);
             } else {
                 s_state.raw_status = data.status;
-
-                /* Allow the first 2 power-on heater pulses to stabilize before enforcing HEAT_STAB fault */
-                uint32_t faults = validate_sample_plausibility(&data);
-                if (s_warmup_discard_remaining > 0) {
-                    s_warmup_discard_remaining--;
-                    faults &= ~(CO2_SENSOR_FAULT_HEAT_STAB | CO2_SENSOR_FAULT_GAS_VALID);
-                }
-
-                s_state.fault_mask = faults;
-                s_state.plausible  = (faults == CO2_SENSOR_FAULT_NONE);
                 s_state.temperature_c = data.temperature;
                 s_state.humidity_rh   = data.humidity;
                 s_state.pressure_hpa  = data.pressure / 100.0f;
                 s_state.gas_resistance_ohm = data.gas_resistance;
 
-                if (s_state.plausible) {
-                    compute_eco2_and_iaq(s_state.temperature_c,
-                                         s_state.humidity_rh,
-                                         s_state.gas_resistance_ohm,
-                                         &s_state.gas_baseline_ohm,
-                                         &s_state.eco2_ppm,
-                                         &s_state.iaq_index);
-                    s_state.sample_count++;
-                    s_state.has_valid_sample = true;
-                    s_state.sample_updated   = true;
+                if (s_warmup_discard_remaining > 0) {
+                    /* Discard initial cold-heater pulses (where MOX resistance starts
+                     * around ~2.5 MOhm before reaching 320 C equilibrium) so they do
+                     * not poison s_state.gas_baseline_ohm. */
+                    s_warmup_discard_remaining--;
+                    s_state.fault_mask = CO2_SENSOR_FAULT_NONE;
+                    s_state.plausible  = true;
+                    s_state.eco2_ppm   = 400;
+                    s_state.iaq_index  = 25;
+                    ESP_LOGI(TAG, "BME690 heater warm-up pulse (%u remaining): T=%.2fC RH=%.1f%% Gas=%.0f Ohm (status=0x%02x)",
+                             (unsigned)s_warmup_discard_remaining,
+                             s_state.temperature_c, s_state.humidity_rh,
+                             s_state.gas_resistance_ohm, s_state.raw_status);
                 } else {
-                    ESP_LOGE(TAG, "Sensor plausibility FAULT (mask=0x%02" PRIx32 " status=0x%02x T=%.1fC RH=%.1f%% Gas=%.0f Ohm)",
-                             s_state.fault_mask, s_state.raw_status,
-                             s_state.temperature_c, s_state.humidity_rh, s_state.gas_resistance_ohm);
+                    uint32_t faults = validate_sample_plausibility(&data);
+                    s_state.fault_mask = faults;
+                    s_state.plausible  = (faults == CO2_SENSOR_FAULT_NONE);
+
+                    if (s_state.plausible) {
+                        compute_eco2_and_iaq(s_state.temperature_c,
+                                             s_state.humidity_rh,
+                                             s_state.gas_resistance_ohm,
+                                             &s_state.gas_baseline_ohm,
+                                             &s_state.eco2_ppm,
+                                             &s_state.iaq_index);
+                        s_state.sample_count++;
+                        s_state.has_valid_sample = true;
+                        s_state.sample_updated   = true;
+                    } else {
+                        ESP_LOGE(TAG, "Sensor plausibility FAULT (mask=0x%02" PRIx32 " status=0x%02x T=%.1fC RH=%.1f%% Gas=%.0f Ohm)",
+                                 s_state.fault_mask, s_state.raw_status,
+                                 s_state.temperature_c, s_state.humidity_rh, s_state.gas_resistance_ohm);
+                    }
                 }
             }
         }
