@@ -16,7 +16,7 @@
   - [x] **Iteration 1 (`step-1-bist-foundation`)**: Scaffold project, pull `espressif/esp-bist==2.0.0-rc.1` from ESP Component Registry, LP Safety Companion + HP Host Diagnostics Agent foundation, `README.md` (Parts 1, 3, Step 4.1) & `REQUIREMENTS.md` (`SR-1`..`SR-5`). Verified on hardware (>6,500 runtime loops passing).
   - [x] **Iteration 2 (`step-2-relay-actuator`)**: Fail-safe relay actuator on `GPIO4` (`GPIO_MODE_INPUT_OUTPUT` with pull-down + `gpio_get_level()` readback diagnostics), `README.md` (Part 2, Step 4.2, Exercise 3) & `REQUIREMENTS.md` (`SR-6`). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x2c070`).
   - [x] **Iteration 3 (`step-3-bme690-sensor`)**: Add `espressif/bme690^1.1.0` from registry, ShuttleBoard-BME690 non-blocking driver (`SDA=GPIO2`, `SCL=GPIO3`, `CS=GPIO10` HIGH, `SDO=GPIO9` LOW for `0x76`) with heater/range/stuck plausibility checks and humidity-compensated eCO2 calculation, `README.md` (Step 4.3) & `REQUIREMENTS.md` (`SR-7`). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x32070`).
-  - [ ] **Iteration 4 (`step-4-safety-supervisor`)**: Deterministic `safety_supervisor` state machine exposing full LP/HP telemetry (`safety_telemetry_t`: mailbox RX/TX counts, raw `LP_STATUS` hex masks, per-bit LP BIST flags, HP audit durations), eCO2 hysteresis control, relay cut-off, and Boot button fault injection.
+  - [x] **Iteration 4 (`step-4-safety-supervisor`)**: Supervised QM application controller (`app_controller.c`, `app_controller.h`) exposing read-only LP/HP telemetry (`app_telemetry_t`: mailbox RX/TX counts, raw `LP_STATUS` hex masks, per-bit LP BIST flags, HP audit durations), eCO2 hysteresis control, relay cut-off, and Boot button (`GPIO28`) fault injection. Built cleanly with zero warnings (`esp_co2_safety_demo.bin`).
   - [ ] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state) and WS2812 RGB LED indicator (`GPIO27`).
 
 ---
@@ -110,6 +110,15 @@
   5. Additionally, `LP_UART_DEFAULT_TX_GPIO_NUM = GPIO_NUM_5` would have hijacked `GPIO5` (`BSP_LCD_EN`) in Iteration 5!
 - **Fix / Rule**:
   - In `lp_uart_init()`, set `cfg.uart_pin_cfg.tx_io_num = GPIO_NUM_NC`, `rx_io_num = GPIO_NUM_NC`, `rts_io_num = GPIO_NUM_NC`, and `cts_io_num = GPIO_NUM_NC` (`-1`). `lp_uart_config_io()` skips `rtc_gpio_init()` when `pin < 0` while still initializing the LP UART peripheral clock and HAL so LP `ESP_LOG` calls do not hang, leaving `GPIO4` (Relay) and `GPIO5` (`BSP_LCD_EN`) owned exclusively by the HP GPIO controller.
+
+### [ISS-011] Strict Domain Separation Between LP Companion, HDA, and `app_controller`
+- **Iteration**: Iteration 4
+- **Symptom / Architectural Smell**: Naming the HP application module `safety_supervisor` and checking `if (!runtime_all_pass || !hp_audit_pass)` on the HP core to enter a host-declared safe state conflicted with the ESP-BIST Host Diagnostics trust model (`docs/internal/host_diagnostics.rst`).
+- **Root Cause**: In ESP-BIST Host Diagnostics, the **LP Safety Companion (`bist_hd_companion`)** is the sole safety supervisor and already judges all LP BIST bits, Q&A answers, HP `DIAG_RSP` audit payloads, and checkpoint deadlines to trigger `bist_hd_safe_state()`. The HP OS is QM (Quality Managed) and must only collaborate (via `bist_hd_agent`) and report status for telemetry/HMI.
+- **Fix / Rule**:
+  1. Renamed the HP module to `app_controller` (`main/app_controller.c`, `main/app_controller.h`), representing the **Supervised QM Application**.
+  2. `app_controller` treats `bist_hd_agent_wait_lp_status()` and `bist_hd_agent_audit_get()` strictly as **read-only telemetry** (`record_postboot_telemetry`, `record_runtime_telemetry`, `record_hp_audit_telemetry`) for serial logging and the Iteration 5 LCD HMI.
+  3. `app_controller` only evaluates application-owned peripheral checks (`co2_sensor_service()` and `relay_actuator_verify_readback()`). When a peripheral fault or injected hang occurs, `app_controller` de-energizes `GPIO4` (`LOW`) and **withholds `bist_hd_checkpoint_reached()`** (`LP_LINK_CKPT_WITHHELD`) so the LP Safety Companion (the true supervisor) detects the missed checkpoint deadline and resets the chip via the LP WDT.
 
 ---
 
