@@ -5,9 +5,9 @@
  */
 
 /*
- * Iteration 4: Supervised QM Application Controller (`app_controller`) & Fault Injection
+ * Iteration 5: ESP-SensairShuttle LCD Dashboard, RGB LED Indicator & Complete
+ * IEC 60730 Class B CO2 Sensor & Fail-Safe Relay Demo
  *
- * Industrial IEC 60730 Class B CO2 Sensor & Fail-Safe Relay Demo
  * Target: ESP-SensairShuttle (ESP32-C5)
  *
  * Domain Separation:
@@ -17,7 +17,10 @@
  *  - Host Diagnostic Agent (bist_hd_agent): Background collaborator on HP core.
  *  - Application Controller (app_controller): Supervised QM control loop driving
  *    BME690 sensing, eCO2 hysteresis, GPIO4 relay control, alive checkpoints, and
- *    read-only telemetry collection for logging and HMI display.
+ *    read-only telemetry collection.
+ *  - Industrial HMI Dashboard (ui_dashboard): Renders live eCO2 telemetry, relay
+ *    status, LP<->HP mailbox communication counters, and granular per-test
+ *    LP/HP BIST status on the 1.83" 240x284 ST7789P3 LCD and WS2812 RGB LED.
  */
 
 #include <stdio.h>
@@ -28,6 +31,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app_controller.h"
+#include "ui_dashboard.h"
 
 static const char *TAG = "co2_safety";
 
@@ -86,21 +90,31 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
 
     ESP_LOGI(TAG, "==========================================================");
-    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Iteration 4");
+    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Iteration 5");
     ESP_LOGI(TAG, "==========================================================");
 
+    /* Initialize the 1.83" LCD and WS2812 RGB LED before starting LP Companion
+     * supervision so SPI LCD hardware reset (~150 ms) does not consume the
+     * post-boot checkpoint window ([ISS-009]). */
+    if (ui_dashboard_init() != ESP_OK) {
+        ESP_LOGW(TAG, "HMI dashboard init warning (continuing in headless safety mode)");
+    }
+
     if (app_controller_init(&tel) != ESP_OK) {
+        ui_dashboard_update(&tel);
         ESP_LOGE(TAG, "Application Controller init failed (app_fault_mask=0x%04" PRIx32 ", state=%s). Awaiting LP Companion WDT reset...",
                  tel.app_fault_mask, app_state_to_str(tel.state));
         return;
     }
 
+    ui_dashboard_update(&tel);
     log_telemetry_summary(&tel);
 
     app_state_t prev_state = tel.state;
 
     while (1) {
         esp_err_t step_err = app_controller_step(&tel);
+        ui_dashboard_update(&tel);
 
         if (tel.sensor.sample_updated) {
             log_sensor_update(&tel);

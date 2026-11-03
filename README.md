@@ -1,6 +1,6 @@
 # Industrial IEC 60730 Class B CO2 Sensor & Fail-Safe Relay Demo on ESP-SensairShuttle
 
-An end-to-end tutorial and reference application demonstrating how to build an **IEC 60730-1 Annex H (Class B)** safety-supervised environmental sensing and fail-safe relay control system on the **ESP-SensairShuttle (`ESP32-C5`)** using the official [`espressif/esp-bist`](https://components.espressif.com/components/espressif/esp-bist) and [`espressif/bme690`](https://components.espressif.com/components/espressif/bme690) components from the ESP Component Registry.
+An end-to-end developer tutorial and reference application demonstrating how to build an **IEC 60730-1 Annex H (Class B)** safety-supervised environmental sensing, fail-safe relay control, and industrial HMI system on the **ESP-SensairShuttle (`ESP32-C5`)** using the official [`espressif/esp-bist`](https://components.espressif.com/components/espressif/esp-bist), [`espressif/bme690`](https://components.espressif.com/components/espressif/bme690), and [`espressif/esp_sensairshuttle`](https://components.espressif.com/components/espressif/esp_sensairshuttle) components from the ESP Component Registry.
 
 ---
 
@@ -12,7 +12,7 @@ Industrial and commercial HVAC controllers, demand-controlled ventilation (DCV) 
 
 ### 1.2 Dual-Core Asymmetric Safety Architecture & Domain Roles on ESP32-C5
 
-The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC-V processors on a single die, divided into three clear architectural roles:
+The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC-V processors on a single die, divided into four clear architectural roles:
 
 1. **LP-Core Safety Companion (`bist_hd_companion` in `main/ulp/main.c`) — The Sole Safety Supervisor**:
    - Runs bare-metal deterministic firmware in dedicated LP SRAM (`16 KB`).
@@ -23,7 +23,10 @@ The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC
 3. **HP-Core Application Controller (`app_controller` in `main/app_controller.c`) — Supervised QM Entity**:
    - Runs the product control loop (ShuttleBoard-BME690 sensing, eCO2 hysteresis comparator, and `GPIO4` fail-safe relay control).
    - Evaluates application-level peripheral plausibility (`co2_sensor_service()` and `relay_actuator_verify_readback()`) and calls `bist_hd_checkpoint_reached()` **only** when peripheral checks pass.
-   - Reads `LP_STATUS` and HDA audit records purely as **read-only telemetry** for serial logging and HMI display (it never duplicates or overrides the LP companion's safety judgment).
+   - Reads `LP_STATUS` and HDA audit records purely as **read-only telemetry** (`app_telemetry_t`) for serial logging and HMI display.
+4. **HP-Core Industrial HMI Dashboard (`ui_dashboard` in `main/ui_dashboard.c`) — Non-Interfering Observer**:
+   - Renders live process data, relay contact & readback status, LP<->HP mailbox communication counters, and individual per-test LP/HP BIST status badges on the **1.83" 240x284 ST7789P3 LCD** and **WS2812 RGB LED (`GPIO27`)**.
+   - Allocates LVGL draw buffers in external **8 MB PSRAM** (`buff_spiram = true`) so SPI DMA never collides with live HP internal SRAM March-A (`BIST_HD_AUDIT_RAM`).
 
 ```mermaid
 flowchart TB
@@ -42,11 +45,13 @@ flowchart TB
             RELAY["Fail-Safe Relay Driver (GPIO4)<br/>GPIO_MODE_INPUT_OUTPUT + Pad Readback"]
             BME["ShuttleBoard-BME690 Driver (I2C 0x76)<br/>Non-Blocking 320C Heater + Plausibility"]
             BTN["User / Fault-Injection Button (GPIO28)<br/>Short=Ack Alarm | Hold 2.5s=Inject Hang"]
+            HMI["Industrial HMI (ui_dashboard)<br/>240x284 ST7789 LCD (PSRAM) + WS2812 RGB LED"]
             CTRL -->|"bist_hd_checkpoint_reached()"| HDA
             HDA -->|"Read-Only Telemetry (LP_STATUS & Audits)"| CTRL
             CTRL -->|"Energize / Verify Pad Level"| RELAY
             BME -->|"eCO2 + Plausibility Status"| CTRL
             BTN -->|"Unlatch / Starve Checkpoints"| CTRL
+            CTRL -->|"app_telemetry_t"| HMI
         end
 
         LPCOMP <-->|"PMU Software Mailbox + IRQ<br/>Tagged 4-Word Frames (0xB5)"| HDA
@@ -72,18 +77,23 @@ flowchart TB
 
 ## Part 2: Hardware Setup & Fail-Safe Relay Wiring on ESP-SensairShuttle
 
-### 2.1 Installing the ShuttleBoard-BME690 Daughterboard & `VDD_SENSOR` Jumper
+### 2.1 Installing the ShuttleBoard-BME690 Daughterboard, LCD & `VDD_SENSOR` Jumper
 
-1. **Shuttle Board Voltage Selection Header (`VDD_SENSOR`)**: Locate the 3-pin voltage selection jumper on the ESP-SensairShuttle mainboard and verify the jumper cap shorts the **`3.3V`** side (all official kit daughterboards operate at `3.3V`).
+1. **Shuttle Board Voltage Selection Header (`VDD_SENSOR`)**: Locate the 3-pin voltage selection jumper on the ESP-SensairShuttle mainboard and verify the jumper cap shorts the **`3.3V`** side.
 2. **ShuttleBoard-BME690 Socket (`9+7 Pin 1.27 mm Header`)**: Seat the **ShuttleBoard-BME690** sensor daughterboard into the 9+7 pin Shuttle connector on the back of the mainboard.
+3. **1.83" ST7789P3 LCD Screen (`240x284`)**: Connect the companion 1.83" LCD module to the mainboard LCD FPC connector (`SPI2_HOST`: `DATA0=GPIO23`, `PCLK=GPIO24`, `CS=GPIO25`, `DC=GPIO26`, `EN=GPIO5`).
 
-| Shuttle Signal | ESP32-C5 GPIO | Role in This Project |
+| Hardware Resource | ESP32-C5 GPIO | Role in This Project |
 | :--- | :---: | :--- |
 | `SDI / SDA` | `GPIO2` | I2C Data (`CONFIG_CO2_I2C_SDA_GPIO=2`) |
 | `SCK / SCL` | `GPIO3` | I2C Clock (`CONFIG_CO2_I2C_SCL_GPIO=3`) |
 | `CS` (`BM_CS`) | `GPIO10` | Driven **HIGH (`1`)** to select the **I2C** interface on the BME690 |
 | `SDO` (`BM_SDO`) | `GPIO9` | Driven **LOW (`0`)** during init to select primary I2C address **`0x76`** (`BME69X_I2C_ADDR_LOW`) |
-| `VDD` / `VDDIO` | `VDD_SENSOR` (`3.3V`) | Sensor supply rail |
+| **External Relay Output** | **`GPIO4`** | **Fail-Safe Relay Coil Control (`CONFIG_CO2_RELAY_GPIO=4`, `GPIO_MODE_INPUT_OUTPUT`)** |
+| **LCD Power Enable** | `GPIO5` | `BSP_LCD_EN` (`PWR_CTRL`) — reserved for 1.83" LCD |
+| **LCD 4-Line SPI** | `GPIO23`–`26` | ST7789P3 Display (`MOSI=23`, `SCLK=24`, `CS=25`, `DC=26`) |
+| **Addressable RGB LED** | `GPIO27` | On-board WS2812 status indicator (`BSP_LED_RGB_IO`) |
+| **Boot / User Button** | `GPIO28` | Active-LOW button (`Short press = Ack Alarm`, `Hold 2.5s = Fault Injection`) |
 
 ### 2.2 External Pin Interface on ESP-SensairShuttle
 
@@ -91,7 +101,7 @@ The **ESP-SensairShuttle v1.0** mainboard provides a 4-pin **External Pin Interf
 
 | Pin | Signal | Notes |
 | :---: | :--- | :--- |
-| **1** | `GPIO5` | Reserved on-board for LCD power control (`BSP_LCD_EN` / `PWR_CTRL`); R14 is not populated by default. **Do not use for external relay.** |
+| **1** | `GPIO5` | Reserved on-board for LCD power control (`BSP_LCD_EN` / `PWR_CTRL`). **Do not use for external relay.** |
 | **2** | **`GPIO4`** | **Fail-Safe Relay Actuator Control Output (`CONFIG_CO2_RELAY_GPIO=4`)** |
 | **3** | `VDD` (`3.3V`) | Logic supply for optocoupler / transistor relay driver stage |
 | **4** | `GND` | Common Ground |
@@ -131,9 +141,9 @@ flowchart LR
 ### 3.1 Prerequisites
 
 - **ESP-IDF `v6.2`** installed and exported in your shell environment.
-- **ESP-SensairShuttle** development board (`ESP32-C5-WROOM-1-N16R8`) with **ShuttleBoard-BME690** installed.
+- **ESP-SensairShuttle** development board (`ESP32-C5-WROOM-1-N16R8`) with **ShuttleBoard-BME690** and **1.83" LCD** installed.
 
-### 3.2 Project Layout (Iteration 4)
+### 3.2 Complete Project Layout
 
 ```text
 esp-co2-safety-demo/
@@ -153,14 +163,16 @@ esp-co2-safety-demo/
     ├── co2_sensor.h
     ├── app_controller.c
     ├── app_controller.h
+    ├── ui_dashboard.c
+    ├── ui_dashboard.h
     └── ulp/
         ├── CMakeLists.txt
         └── main.c
 ```
 
-### 3.3 Pulling `espressif/esp-bist` and `espressif/bme690` from the ESP Component Registry
+### 3.3 Pulling Components from the ESP Component Registry (`main/idf_component.yml`)
 
-In `main/idf_component.yml`, the project declares direct dependencies on `espressif/esp-bist` and `espressif/bme690` from `components.espressif.com`:
+In `main/idf_component.yml`, all three components (`espressif/esp-bist`, `espressif/bme690`, and `espressif/esp_sensairshuttle`) are fetched directly from `components.espressif.com`:
 
 ```yaml
 dependencies:
@@ -169,11 +181,30 @@ dependencies:
     version: "==2.0.0-rc.1"
   espressif/bme690:
     version: "^1.1.0"
+  espressif/esp_sensairshuttle:
+    version: "^1.0.0"
 ```
 
 ### 3.4 Configuring `sdkconfig.defaults`
 
 ```ini
+# Target & Flash configuration for ESP-SensairShuttle (ESP32-C5)
+CONFIG_IDF_TARGET="esp32c5"
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
+
+# Enable 8 MB PSRAM on ESP32-C5-WROOM-1-N16R8 (used for LVGL draw buffers
+# so SPI LCD DMA stays outside the internal SRAM span marched by BIST_HD_AUDIT_RAM)
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+
+# LVGL Fonts for 240x284 Industrial Dashboard
+CONFIG_LV_FONT_MONTSERRAT_12=y
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
+
 # Enable ULP LP-Core Safety Companion
 CONFIG_ULP_COPROC_ENABLED=y
 CONFIG_ULP_COPROC_TYPE_LP_CORE=y
@@ -193,7 +224,6 @@ CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000
 CONFIG_ESP_BIST_HOST_DIAGNOSTICS=y
 CONFIG_ESP_BIST_HD_AUDIT_QA=y
 CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT=y
-# Sized to accommodate post-boot HP peripheral initialization (I2C, BME690, LCD)
 CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=15
 CONFIG_ESP_BIST_HD_AUDIT_IRQ_LATENCY=y
 CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=5000
@@ -211,11 +241,12 @@ set(app_sources
     "relay_actuator.c"
     "co2_sensor.c"
     "app_controller.c"
+    "ui_dashboard.c"
 )
 
 idf_component_register(SRCS ${app_sources}
                        INCLUDE_DIRS "."
-                       REQUIRES ulp esp-bist esp_driver_gpio esp_timer bme690 i2c_bus
+                       REQUIRES ulp esp-bist esp_driver_gpio esp_timer bme690 i2c_bus esp_sensairshuttle
                        WHOLE_ARCHIVE)
 
 ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"
@@ -226,16 +257,33 @@ ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"
 
 ## Part 4: Step-by-Step Firmware Walkthrough
 
-### Step 4.1: LP Safety Companion & HP Host Diagnostics Foundation
+### Step 4.1: LP Safety Companion (`main/ulp/main.c`)
 
-- **LP Companion (`main/ulp/main.c`)**: Runs `bist_hd_companion_init()` and `bist_hd_companion_loop()`. It is the **sole safety supervisor** in the system: it judges its own LP BIST results, challenges the HP Host Diagnostic Agent (`BIST_HD_MSG_CHALLENGE`), triggers HP catalog audits (`BIST_HD_MSG_DIAG_REQ` for `CPU`, `CSR`, `RAM`), verifies checkpoint deadlines, and owns `bist_hd_safe_state()` + the `50 ms` LP WDT.
-- **Host Diagnostic Agent (`bist_hd_agent`)**: Started by `bist_hd_agent_start()`. Automatically services `CHALLENGE` and `DIAG_REQ` frames in a high-priority worker task (`priority 24`) and exposes `bist_hd_checkpoint_reached()`, `bist_hd_agent_wait_lp_status()`, and `bist_hd_agent_audit_get()` to the application controller.
+The LP-core firmware runs `bist_hd_companion_init()` and `bist_hd_companion_loop()` every `10 ms`:
+
+```c
+int main(void)
+{
+    if (bist_hd_companion_init() != 0) {
+        return 0;
+    }
+
+    while (1) {
+        bist_hd_companion_loop();
+        bist_hd_comp_port_delay_us(RUNTIME_INTERVAL_US);
+    }
+
+    return 0;
+}
+```
+
+> **Critical Implementation Note (`[ISS-012]`)**: Never override `bist_hd_safe_state()` in a separate translation unit without understanding `s_in_safe_state` in `bist_hd_companion.c`. The library's built-in `bist_hd_safe_state()` sets the file-static `s_in_safe_state = true` flag that causes `bist_hd_companion_loop()` to stop calling `lp_wdt_feed()`. Keeping `main/ulp/main.c` identical to `samples/idf/main/ulp/main.c` ensures that any LP or HP diagnostic failure latches `s_in_safe_state = true` and triggers the `50 ms` LP WDT hardware reset.
 
 ---
 
 ### Step 4.2: Fail-Safe Relay Driver with Digital I/O Readback Diagnostics (`main/relay_actuator.c`)
 
-Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, digital output pins that control safety-related actuators must be verified to ensure the physical pin voltage matches the software's commanded state. In `main/relay_actuator.c`, we configure `GPIO4` (`CONFIG_CO2_RELAY_GPIO`) using **`GPIO_MODE_INPUT_OUTPUT`** with internal pull-down enabled so `gpio_get_level(GPIO_NUM_4)` reads the physical pad voltage while driving the output.
+Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO`) is configured with **`GPIO_MODE_INPUT_OUTPUT`** and internal pull-down enabled so `gpio_get_level(GPIO_NUM_4)` reads the physical pad voltage while driving the output.
 
 > **Hardware Pin-Mux Pitfall (`[ISS-010]`)**: On `ESP32-C5`, `LP_CORE_UART_DEFAULT_CONFIG()` defaults LP UART RX to `GPIO4` and TX to `GPIO5`. Calling `lp_core_uart_init()` with default pins switches `GPIO4` to `RTC_GPIO_MODE_INPUT_ONLY`, disconnecting the HP output driver! Therefore, `lp_uart_init()` sets `tx_io_num = GPIO_NUM_NC` and `rx_io_num = GPIO_NUM_NC` to preserve `GPIO4` (Relay) and `GPIO5` (`BSP_LCD_EN`) for the HP GPIO matrix.
 
@@ -249,25 +297,39 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, digital output pins that contro
 
 ### Step 4.4: Supervised Application Controller & Telemetry Collector (`main/app_controller.c`)
 
-#### 4.4.1 Why `app_controller` Does Not Duplicate HDA / LP Companion Judgment
-
-In the ESP-BIST Host Diagnostics architecture:
-- The **LP Companion** owns global safety judgment for CPU, CSR, RAM, Flash, Q&A, and Checkpoints.
-- The **Host Diagnostic Agent (HDA)** executes HP-side CPU/CSR/RAM audits and answers Q&A challenges.
-- The **Application Controller (`app_controller.c`)** is the **supervised QM application**. It has three responsibilities:
-  1. **Process Control (`evaluate_co2_control_logic`)**: Compares plausible `eCO2` readings against `CONFIG_CO2_WARNING_THRESHOLD_PPM` (`800 ppm`) and `CONFIG_CO2_ALARM_THRESHOLD_PPM` (`1000 ppm`) with `CONFIG_CO2_HYSTERESIS_PPM` (`150 ppm` -> recovery at `<= 850 ppm`) to control the `GPIO4` relay:
-     - `APP_STATE_INIT`: Startup initialization (`GPIO4 = LOW`).
-     - `APP_STATE_NORMAL` (`eCO2 < 800 ppm`): Relay energized (`GPIO4 = HIGH / CLOSED`).
-     - `APP_STATE_WARNING` (`800 <= eCO2 < 1000 ppm`): Relay energized (`GPIO4 = HIGH / CLOSED`), warning active.
-     - `APP_STATE_CO2_ALARM` (`eCO2 >= 1000 ppm`): Relay de-energized (`GPIO4 = LOW / OPEN`) until `eCO2 <= 850 ppm`.
-  2. **Peripheral Plausibility & Alive Checkpoint Gating**: Checks `co2_sensor_service()` and `relay_actuator_verify_readback()`. Only when both peripheral checks pass (and no fault injection is active) does `app_controller_step()` call `bist_hd_checkpoint_reached()`. If a sensor or relay I/O fault occurs (`APP_STATE_PERIPH_FAULT`), `app_controller` immediately forces `GPIO4 = LOW` and **stops calling `bist_hd_checkpoint_reached()`**, allowing the LP Safety Companion to trigger an LP WDT hardware reset.
-  3. **Read-Only Telemetry Collection (`app_telemetry_t`)**: Calls `bist_hd_agent_wait_lp_status()` and `bist_hd_agent_audit_get()` purely to populate `app_telemetry_t` (mailbox RX/CKPT counts, raw `LP_STATUS` hex masks, decoded LP BIST flags, and HP audit durations) for serial logging and the Iteration 5 LCD HMI.
+`main/app_controller.c` is the **supervised QM application**:
+1. **Process Control (`evaluate_co2_control_logic`)**: Compares plausible `eCO2` readings against `800 ppm` (`WARNING`) and `1000 ppm` (`CO2_ALARM`) with `150 ppm` hysteresis (recovery at `<= 850 ppm`) to control the `GPIO4` relay.
+2. **Peripheral Plausibility & Alive Checkpoint Gating**: Calls `bist_hd_checkpoint_reached()` only when `co2_sensor_service()` and `relay_actuator_verify_readback()` pass (and no button fault injection is active).
+3. **Read-Only Telemetry Collection (`app_telemetry_t`)**: Collects `LP_STATUS` masks and HDA audit durations via `bist_hd_agent_wait_lp_status()` and `bist_hd_agent_audit_get()` for the LCD HMI.
 
 ---
 
-## Part 5: Building & Verifying (Iteration 4)
+### Step 4.5: Industrial HMI Dashboard on 1.83" LCD & WS2812 RGB LED (`main/ui_dashboard.c`)
+
+`main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD and WS2812 RGB LED (`GPIO27`):
+
+- **Freedom From Interference (`[ISS-004]`)**: LVGL draw buffers are allocated in **PSRAM (`buff_spiram = true`)** so SPI LCD DMA transfers never touch the internal SRAM span (`_bist_hp_ram_start`..`_bist_hp_ram_end`) marched by `BIST_HD_AUDIT_RAM`.
+- **240x284 Screen Layout**:
+  1. **Top Status Banner (`y=0..30`)**: Color-coded state (`NORMAL - SAFE`, `CO2 WARNING`, `CO2 ALARM - TRIP`, `FAULT: HANG INJ`) + live LP mailbox heartbeat (`*LP:<count>`).
+  2. **Process & eCO2 Card (`y=33..115`)**: Large 28-pt `eCO2 (ppm)` readout, `W:800 A:1000 Rec<=850 ppm` setpoints, and live `T`, `RH`, `Gas (kOhm)`, and `IAQ`.
+  3. **Fail-Safe Relay & I/O Card (`y=118..154`)**: `RELAY: CLOSED (1)` (green) vs `RELAY: OPEN (0)` (red) badge + `IO4 RDBK: OK/ERR` and `SENS: OK/ERR`.
+  4. **LP<->HP Mailbox Communication Bar (`y=157..197`)**: Live `MBX:ACTIVE | QA/IRQ:OK`, `RX:<count>`, `CKPT:<count>`, and raw `LP_STATUS` hex mask (`M:40000067h`).
+  5. **Granular LP BIST & HP Audit Matrix (`y=200..280`)**:
+     - Six individual LP-Core BIST badges: `LP:REG`, `LP:CSR`, `LP:MAR`, `LP:ABR`, `LP:STK`, `LP:CRC`.
+     - Three HP-Core Host Audit badges with live execution duration: `HP:CPU 0m`, `HP:CSR 0m`, `HP:RAM 10m`.
+- **WS2812 RGB LED (`GPIO27`)**:
+  - `APP_STATE_INIT`: Solid Blue
+  - `APP_STATE_NORMAL`: Slow Breathing Green
+  - `APP_STATE_WARNING`: Slow Blinking Amber
+  - `APP_STATE_CO2_ALARM` / `APP_STATE_PERIPH_FAULT`: Fast Blinking Red
+
+---
+
+## Part 5: Building, Flashing & Annotated Serial Output
 
 ```bash
+. $IDF_PATH/export.sh
+rm -f sdkconfig
 idf.py set-target esp32c5
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
@@ -275,13 +337,17 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Expected serial output on ESP-SensairShuttle:
 ```text
+I (...) ui_dash: WS2812 RGB status indicator initialized on GPIO27
+I (...) ESP-SensairShuttle: Display initialized with resolution 240x284
+I (...) ui_dash: 1.83" ST7789P3 LCD dashboard initialized (240x284)
+I (...) relay_io: Initialized fail-safe relay on GPIO4 (state=DE-ENERGIZED/LOW, readback=OK)
 I (...) app_ctrl: === Post-Boot LP BIST Telemetry (8000005bh) ===
 I (...) app_ctrl: Post-boot BIST: PASS
 I (...) relay_io: Post-boot I/O self-test: PASS (GPIO4 verified LOW / de-energized)
 I (...) co2_sensor: ShuttleBoard-BME690 initialized at I2C 0x76 (chip_id=0x61, meas_window=142 ms)
 I (...) app_ctrl: Application Controller initialized -> State=NORMAL, Relay=ENERGIZED (Warning=800 ppm, Alarm=1000 ppm, Recovery<=850 ppm)
 I (...) co2_safety: [Loop 10 | AppState=NORMAL | MBX=ACTIVE (RX=11 CKPT=10)] LP_BIST=PASS (40000067h) | HP_Audit=PASS [CPU=0ms CSR=0ms RAM=10ms] | Relay[GPIO4]=CLOSED/ENERGIZED (rdbk=1:OK)
-I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1000 Rec<=850) | IAQ=25 | T=29.30 C | RH=53.1 % | P=925.3 hPa | Gas=64200 Ohm (base=64200) | Relay=CLOSED(1) | plaus=PASS (fault=0x00)
+I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1000 Rec<=850) | IAQ=25 | T=28.60 C | RH=53.4 % | P=925.5 hPa | Gas=84000 Ohm (base=84000) | Relay=CLOSED(1) | plaus=PASS (fault=0x00)
 ```
 
 ---
@@ -290,43 +356,26 @@ I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1
 
 ### Exercise 1: High-CO2 Process Alarm Trip & Hysteresis Recovery
 
-1. Let the board run in clean air for `~5 seconds` so `eCO2=400 ppm`, `AppState=NORMAL`, and `Relay[GPIO4]=CLOSED/ENERGIZED (rdbk=1:OK)`.
+1. Observe the 1.83" LCD in clean air: top banner is green (`NORMAL - SAFE`), `RELAY: CLOSED (1)` is green, RGB LED breathes green, and all 9 BIST/Audit badges (`LP:REG`..`HP:RAM`) are green.
 2. Breathe gently onto the **ShuttleBoard-BME690** sensor on the back of the board.
 3. **Expected Result**:
-   - As MOX gas resistance drops and humidity rises, `eCO2` crosses `800 ppm` (`AppState=WARNING`) and then `>= 1000 ppm` (`AppState=CO2_ALARM`):
-     ```text
-     W (...) app_ctrl: HIGH CO2 ALARM TRIP: eCO2=1420 ppm >= 1000 ppm! Fail-safe relay DE-ENERGIZED (GPIO4=LOW)
-     I (...) co2_safety: [Loop ... | AppState=CO2_ALARM | MBX=ACTIVE ...] Relay[GPIO4]=OPEN/SAFE (rdbk=0:OK)
-     ```
-   - Stop breathing on the sensor and allow fresh air to clear the sensor.
-   - Notice the relay stays **OPEN (`GPIO4=LOW`)** while `eCO2` is between `1000 ppm` and `851 ppm` (hysteresis deadband).
-   - Once `eCO2 <= 850 ppm`, the controller logs `CO2 ALARM CLEARED` and re-energizes `GPIO4=HIGH`.
+   - When `eCO2 >= 800 ppm`, the top banner turns amber (`CO2 WARNING`) and the RGB LED blinks amber while the relay stays closed.
+   - When `eCO2 >= 1000 ppm`, the top banner turns red (`CO2 ALARM - TRIP`), the RGB LED fast-blinks red, and the relay immediately trips open (`RELAY: OPEN (0)`, `GPIO4 = LOW`).
+   - Stop breathing on the sensor; once `eCO2 <= 850 ppm` (hysteresis recovery), the relay automatically re-energizes (`RELAY: CLOSED (1)`) and the banner returns to `NORMAL - SAFE`.
 
 ---
 
 ### Exercise 2: Simulated QM Host Hang / Checkpoint Starvation (Button Long-Press)
 
-To verify that the **LP Safety Companion** independently forces the system into a safe state if the HP FreeRTOS application stops making progress:
-
-1. While the board is running in `AppState=NORMAL` (`Relay[GPIO4]=CLOSED/ENERGIZED`), **press and hold the `Boot` button (`GPIO28`) for `2.5 seconds`**.
+1. While running in `NORMAL - SAFE` (or `CO2 ALARM`), **press and hold the `Boot` button (`GPIO28`) for `2.5 seconds`**.
 2. **Expected Result**:
-   - `poll_user_button()` triggers `app_controller_inject_hang_fault()`:
-     ```text
-     W (...) app_ctrl: ====================================================================
-     W (...) app_ctrl:  FAULT INJECTION TRIGGERED: Withholding HP alive checkpoints!
-     W (...) app_ctrl:  Relay placed in SAFE STATE (GPIO4=LOW). LP Safety Companion will
-     W (...) app_ctrl:  detect checkpoint starvation and trigger an LP WDT reset (~375ms)
-     W (...) app_ctrl: ====================================================================
-     E (...) co2_safety: App peripheral fault active (app_fault_mask=0x0004, MBX=CKPT_WITHHELD). Checkpoints withheld; awaiting LP Companion WDT reset...
-     ```
-   - Although the HP FreeRTOS kernel and HDA Q&A responder are still alive, `app_controller` stops calling `bist_hd_checkpoint_reached()`.
-   - Within `15` LP companion loops (`~375 ms`), the LP companion detects `s_checkpoint_miss_count > CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS`, enters `bist_hd_safe_state()`, stops feeding the `50 ms` LP WDT, and **resets the entire ESP32-C5 SoC** (`rst:0x10 (LP_WDT_SYS)`), rebooting cleanly back into Post-Boot BIST verification!
+   - The LCD banner switches to `FAULT: HANG INJ`, `MBX:CKPT_WITHHELD` appears in the mailbox bar, `RELAY: OPEN (0)` turns red (`GPIO4 = LOW`), and `CKPT` stops incrementing while `RX` continues to count up for 15 loops.
+   - After 15 companion loops (`~375 ms`), the LP Safety Companion detects `ckpt miss`, enters `bist_hd_safe_state()`, stops feeding the `50 ms` LP WDT, and **resets the entire ESP32-C5 SoC** (`rst:0x10 (LP_WDT_SYS)`), rebooting cleanly back into Post-Boot BIST verification!
 
 ---
 
 ### Exercise 3: Actuator Digital I/O Readback Fault Test (IEC 60730 H.2.16.7)
 
-1. Boot the ESP-SensairShuttle into `AppState=NORMAL` (`Relay[GPIO4]=CLOSED/ENERGIZED`).
-2. Momentarily jumper **Pin 2 (`GPIO4`)** to **Pin 4 (`GND`)** on the 4-pin External Pin Interface.
-3. **Expected Result**:
-   - `relay_actuator_verify_readback()` detects `commanded=1, actual=0`, sets `APP_FAULT_RELAY_READBACK` (`0x0001`), forces `GPIO4=LOW`, and withholds checkpoints (`MBX=CKPT_WITHHELD`), causing the LP Safety Companion to reset the chip via the LP WDT.
+1. While `RELAY: CLOSED (1)` (`GPIO4 = HIGH`), momentarily jumper **Pin 2 (`GPIO4`)** to **Pin 4 (`GND`)** on the 4-pin External Pin Interface.
+2. **Expected Result**:
+   - `relay_actuator_verify_readback()` detects `commanded=1, actual=0`, the LCD displays `PERIPHERAL FAULT` and `IO4 RDBK: ERR`, `GPIO4` is forced `LOW`, and checkpoints are withheld (`MBX:CKPT_WITHHELD`) until the LP Safety Companion resets the SoC via the LP WDT.

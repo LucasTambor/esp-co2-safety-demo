@@ -17,7 +17,7 @@
   - [x] **Iteration 2 (`step-2-relay-actuator`)**: Fail-safe relay actuator on `GPIO4` (`GPIO_MODE_INPUT_OUTPUT` with pull-down + `gpio_get_level()` readback diagnostics), `README.md` (Part 2, Step 4.2, Exercise 3) & `REQUIREMENTS.md` (`SR-6`). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x2c070`).
   - [x] **Iteration 3 (`step-3-bme690-sensor`)**: Add `espressif/bme690^1.1.0` from registry, ShuttleBoard-BME690 non-blocking driver (`SDA=GPIO2`, `SCL=GPIO3`, `CS=GPIO10` HIGH, `SDO=GPIO9` LOW for `0x76`) with heater/range/stuck plausibility checks and humidity-compensated eCO2 calculation, `README.md` (Step 4.3) & `REQUIREMENTS.md` (`SR-7`). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x32070`).
   - [x] **Iteration 4 (`step-4-safety-supervisor`)**: Supervised QM application controller (`app_controller.c`, `app_controller.h`) exposing read-only LP/HP telemetry (`app_telemetry_t`: mailbox RX/TX counts, raw `LP_STATUS` hex masks, per-bit LP BIST flags, HP audit durations), eCO2 hysteresis control, relay cut-off, and Boot button (`GPIO28`) fault injection. Built cleanly with zero warnings (`esp_co2_safety_demo.bin`).
-  - [ ] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state) and WS2812 RGB LED indicator (`GPIO27`).
+  - [x] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (`main/ui_dashboard.c`, `main/ui_dashboard.h` displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state), WS2812 RGB LED indicator (`GPIO27`), and fix `[ISS-012]` LP WDT reset latch in `main/ulp/main.c`.
 
 ---
 
@@ -119,6 +119,31 @@
   1. Renamed the HP module to `app_controller` (`main/app_controller.c`, `main/app_controller.h`), representing the **Supervised QM Application**.
   2. `app_controller` treats `bist_hd_agent_wait_lp_status()` and `bist_hd_agent_audit_get()` strictly as **read-only telemetry** (`record_postboot_telemetry`, `record_runtime_telemetry`, `record_hp_audit_telemetry`) for serial logging and the Iteration 5 LCD HMI.
   3. `app_controller` only evaluates application-owned peripheral checks (`co2_sensor_service()` and `relay_actuator_verify_readback()`). When a peripheral fault or injected hang occurs, `app_controller` de-energizes `GPIO4` (`LOW`) and **withholds `bist_hd_checkpoint_reached()`** (`LP_LINK_CKPT_WITHHELD`) so the LP Safety Companion (the true supervisor) detects the missed checkpoint deadline and resets the chip via the LP WDT.
+
+### [ISS-012] Custom `bist_hd_safe_state()` Override in `main/ulp/main.c` Prevented `s_in_safe_state` From Latching (LP WDT Kept Being Fed!)
+- **Iteration**: Iteration 4 / Fixed in Iteration 5 (Observed in `terminals/3.txt` lines 35–69)
+- **Symptom**: After holding `GPIO28` to trigger Fault Injection (`MBX=CKPT_WITHHELD`), `RX` continued incrementing past `15` loops (`RX=2044`..`2054+`, `CKPT=2042`) without the LP WDT resetting the board!
+- **Root Cause**:
+  1. In `managed_components/espressif__esp-bist/src/bist/companion/bist_hd_companion.c`, `s_in_safe_state` is a `static bool` variable private to `bist_hd_companion.c`.
+  2. The library's default `__attribute__((weak)) void bist_hd_safe_state(void)` sets `s_in_safe_state = true;`. At the top of `bist_hd_companion_loop()`, `if (s_in_safe_state) { return 0; }` skips `lp_wdt_feed()`.
+  3. Because `main/ulp/main.c` defined a strong override of `bist_hd_safe_state()`, the library's weak `bist_hd_safe_state()` was **replaced** and `s_in_safe_state` in `bist_hd_companion.c` was **never set to `true`**!
+  4. Furthermore, in `main/ulp/main.c`, `bist_hd_Safe_state()` called `bist_hd_comp_port_send(&notify)` which uses `MAILBOX_SEND_WAIT (-1)`. Or when `bist_hd_companion_loop()` was called again, `s_in_safe_state` was still `0`, so it kept calling `lp_wdt_feed()`!
+- **Fix / Rule**:
+  - Removed the custom `bist_hd_safe_state()` override from `main/ulp/main.c` (making `main/ulp/main.c` identical to `samples/idf/main/ulp/main.c` and `tests/integration/hd_idf/main/ulp/main.c`). Now, when `s_checkpoint_miss_count > CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS`, the library's `bist_hd_safe_state()` sets `s_in_safe_state = true`, subsequent `bist_hd_companion_loop()` calls return immediately without calling `lp_wdt_feed()`, and the LP WDT resets the SoC 50 ms later.
+
+### [ISS-013] Avoiding I2C0 Bus Conflict Between `bsp_display_start()` (CST816S Touch) and `espressif/bme690` (`i2c_bus`)
+- **Iteration**: Iteration 5
+- **Symptom / Risk**: `bsp_display_start()` in `espressif/esp_sensairshuttle` calls `bsp_display_indev_touch_init()`, which calls `bsp_i2c_init()` on `I2C_NUM_0` (`GPIO2`/`GPIO3`) and probes a CST816S touch controller (`0x15`, not present on the non-touch display kit).
+- **Fix / Rule**: In `main/ui_dashboard.c`, initialize LVGL (`lvgl_port_init`), the ST7789P3 SPI panel (`bsp_display_new` + `esp_lcd_panel_disp_on_off`), and register the display (`lvgl_port_add_disp`) directly without calling `bsp_display_indev_touch_init()`, and allocate the LVGL draw buffer in PSRAM (`buff_spiram = true`) to satisfy `[ISS-004]`.
+
+### [ISS-014] `espressif/esp_sensairshuttle` v1.0.0 (`bsp_audio.c`) & `espressif/esp_codec_dev` v1.5.11 Compatibility on ESP-IDF v6.2
+- **Iteration**: Iteration 5
+- **Symptom**:
+  1. `src/bsp_audio.c` in `espressif/esp_sensairshuttle` failed to compile because `audio_codec_adc_cfg_t` in `espressif/esp_codec_dev` is guarded by `CONFIG_CODEC_DATA_ADC_SUPPORT` and `dummy_codec_new()` is guarded by `CONFIG_CODEC_DUMMY_SUPPORT` (both default to `n`).
+  2. Once enabled, `platform/audio_codec_data_adc.c` in `espressif/esp_codec_dev` failed on ESP-IDF v6.2 because `SOC_ADC_MAX_CHANNEL_NUM` and `SOC_ADC_CHANNEL_NUM(unit)` were removed from ESP-IDF v6.2's `soc_caps.h`.
+- **Fix / Rule**:
+  1. Enabled `CONFIG_CODEC_DUMMY_SUPPORT=y` and `CONFIG_CODEC_DATA_ADC_SUPPORT=y` in `sdkconfig.defaults`.
+  2. Added `idf_build_set_property(COMPILE_DEFINITIONS "SOC_ADC_MAX_CHANNEL_NUM=6" APPEND)` and `idf_build_set_property(C_COMPILE_OPTIONS "-DSOC_ADC_CHANNEL_NUM(u)=6" APPEND)` in the top-level `CMakeLists.txt` (ESP32-C5 `ADC1` has 6 channels).
 
 ---
 

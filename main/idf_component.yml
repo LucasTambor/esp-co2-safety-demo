@@ -4,3 +4,5 @@ dependencies:
     version: "==2.0.0-rc.1"
   espressif/bme690:
     version: "^1.1.0"
+  espressif/esp_sensairshuttle:
+    version: "^1.0.0"
