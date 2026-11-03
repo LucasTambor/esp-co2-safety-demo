@@ -61,4 +61,50 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
             and gas resistance remain bit-for-bit identical for this many
             consecutive readings, the sensor is flagged as stuck/frozen.
 
+    config CO2_WARNING_THRESHOLD_PPM
+        int "eCO2 Warning Threshold (ppm)"
+        range 450 4500
+        default 800
+        help
+            eCO2 concentration (ppm) at which the safety supervisor enters
+            SAFETY_STATE_WARNING. The fail-safe relay remains energized while
+            visual/HMI warning indicators activate.
+
+    config CO2_ALARM_THRESHOLD_PPM
+        int "eCO2 Alarm Trip Threshold (ppm)"
+        range 500 5000
+        default 1000
+        help
+            eCO2 concentration (ppm) at or above which the safety supervisor
+            immediately enters SAFETY_STATE_ALARM and de-energizes the fail-safe
+            relay (GPIO4 = LOW).
+
+    config CO2_HYSTERESIS_PPM
+        int "eCO2 Alarm Recovery Hysteresis (ppm)"
+        range 20 1000
+        default 150
+        help
+            Hysteresis band in ppm below CONFIG_CO2_ALARM_THRESHOLD_PPM required
+            to clear an active CO2 alarm (e.g., 1000 - 150 = 850 ppm). Prevents
+            relay contact chatter near the trip point.
+
+    config CO2_RELAY_MANUAL_LATCH
+        bool "Require Manual Button Press to Reset Tripped CO2 Alarm"
+        default n
+        help
+            When enabled, once SAFETY_STATE_ALARM trips the relay, the relay
+            remains latched in the de-energized state even after eCO2 drops
+            below (CONFIG_CO2_ALARM_THRESHOLD_PPM - CONFIG_CO2_HYSTERESIS_PPM)
+            until the operator short-presses the Boot button (GPIO28).
+
+    config CO2_BUTTON_GPIO
+        int "User / Boot Button GPIO Pin (Active-LOW)"
+        range 0 28
+        default 28
+        help
+            Active-LOW user button on ESP-SensairShuttle v1.0 (GPIO28).
+            - Short press (< 1.5 s): Acknowledge / unlatch cleared CO2 alarm.
+            - Long press  (>= 3.0 s): Inject simulated HP host hang (checkpoint
+              starvation) to demonstrate LP companion WDT fail-safe reset.
+
 endmenu

@@ -5,6 +5,7 @@ set(app_sources
     "main.c"
     "relay_actuator.c"
     "co2_sensor.c"
+    "app_controller.c"
 )
 
 idf_component_register(SRCS ${app_sources}
