@@ -13,4 +13,52 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
             - HIGH (1): Relay coil energized (Normal / Safe to operate)
             - LOW  (0): Relay coil de-energized (Tripped / Safe State)
 
+    config CO2_I2C_SDA_GPIO
+        int "ShuttleBoard / External I2C SDA GPIO Pin"
+        range 0 28
+        default 2
+        help
+            I2C SDA pin on ESP-SensairShuttle (GPIO2 / BSP_I2C_SDA).
+
+    config CO2_I2C_SCL_GPIO
+        int "ShuttleBoard / External I2C SCL GPIO Pin"
+        range 0 28
+        default 3
+        help
+            I2C SCL pin on ESP-SensairShuttle (GPIO3 / BSP_I2C_SCL).
+
+    config CO2_SHUTTLE_CS_GPIO
+        int "ShuttleBoard CS GPIO Pin (HIGH = I2C mode)"
+        range 0 28
+        default 10
+        help
+            BM_CS pin on the ESP-SensairShuttle 9+7 Shuttle connector (GPIO10).
+            Driven HIGH to select the I2C interface on ShuttleBoard-BME690.
+
+    config CO2_SHUTTLE_SDO_GPIO
+        int "ShuttleBoard SDO GPIO Pin (LOW = 0x76 I2C address)"
+        range 0 28
+        default 9
+        help
+            BM_SDO pin on the ESP-SensairShuttle 9+7 Shuttle connector (GPIO9).
+            Driven LOW during sensor initialization to select primary I2C
+            address 0x76 (BME69X_I2C_ADDR_LOW).
+
+    config CO2_SAMPLE_PERIOD_MS
+        int "Environmental Sensor Sampling Period (ms)"
+        range 200 10000
+        default 1000
+        help
+            Minimum interval in milliseconds between forced-mode BME690
+            environmental and gas resistance measurements.
+
+    config CO2_STUCK_SAMPLE_LIMIT
+        int "Consecutive Identical Raw Samples Before Stuck-Sensor Fault"
+        range 3 100
+        default 15
+        help
+            IEC 60730 plausibility check: if temperature, humidity, pressure,
+            and gas resistance remain bit-for-bit identical for this many
+            consecutive readings, the sensor is flagged as stuck/frozen.
+
 endmenu

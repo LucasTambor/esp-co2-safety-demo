@@ -15,7 +15,7 @@
 - **Iterations**:
   - [x] **Iteration 1 (`step-1-bist-foundation`)**: Scaffold project, pull `espressif/esp-bist==2.0.0-rc.1` from ESP Component Registry, LP Safety Companion + HP Host Diagnostics Agent foundation, `README.md` (Parts 1, 3, Step 4.1) & `REQUIREMENTS.md` (`SR-1`..`SR-5`). Verified on hardware (>6,500 runtime loops passing).
   - [x] **Iteration 2 (`step-2-relay-actuator`)**: Fail-safe relay actuator on `GPIO4` (`GPIO_MODE_INPUT_OUTPUT` with pull-down + `gpio_get_level()` readback diagnostics), `README.md` (Part 2, Step 4.2, Exercise 3) & `REQUIREMENTS.md` (`SR-6`). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x2c070`).
-  - [ ] **Iteration 3 (`step-3-bme690-sensor`)**: Add `espressif/bme690^1.1.0` from registry, ShuttleBoard-BME690 driver (`SDA=GPIO2`, `SCL=GPIO3`, `CS=GPIO10` HIGH, `SDO=GPIO9` LOW for `0x76`) with heater/range/stuck plausibility checks and humidity-compensated eCO2 calculation.
+  - [x] **Iteration 3 (`step-3-bme690-sensor`)**: Add `espressif/bme690^1.1.0` from registry, ShuttleBoard-BME690 non-blocking driver (`SDA=GPIO2`, `SCL=GPIO3`, `CS=GPIO10` HIGH, `SDO=GPIO9` LOW for `0x76`) with heater/range/stuck plausibility checks and humidity-compensated eCO2 calculation, `README.md` (Step 4.3) & `REQUIREMENTS.md` (`SR-7`). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x32070`).
   - [ ] **Iteration 4 (`step-4-safety-supervisor`)**: Deterministic `safety_supervisor` state machine exposing full LP/HP telemetry (`safety_telemetry_t`: mailbox RX/TX counts, raw `LP_STATUS` hex masks, per-bit LP BIST flags, HP audit durations), eCO2 hysteresis control, relay cut-off, and Boot button fault injection.
   - [ ] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state) and WS2812 RGB LED indicator (`GPIO27`).
 
@@ -64,6 +64,52 @@
 - **Symptom**: Calling `user-idf-tools:build_project` failed with `No module named 'esp_pylib'`.
 - **Root Cause**: The MCP server spawns `idf.py` without sourcing `/home/tambor/projects/esp-idf/export.sh` for the ESP-IDF v6.2 Python 3.12 virtual environment (`/home/tambor/.espressif/python_env/idf6.2_py3.12_env`).
 - **Fix / Rule**: Run ESP-IDF builds via the Shell tool after sourcing `. /home/tambor/projects/esp-idf/export.sh && idf.py build`.
+
+### [ISS-007] BME690 `140 ms` Forced-Mode Heater Duration vs `10 ms` LP Companion Checkpoint Deadline
+- **Iteration**: Iteration 3
+- **Symptom**: If the HP supervision task calls `bme69x_set_op_mode(BME69X_FORCED_MODE)` and blocks for `bme69x_get_meas_dur() + 100 ms` (`~140 ms`) before reading data, the LP Safety Companion (`10 ms` loop period, `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=3` = `~30 ms` deadline) detects a missed alive checkpoint (`ckpt miss`), enters `bist_hd_safe_state()`, and resets the chip via the LP WDT.
+- **Root Cause**: `bist_hd_checkpoint_reached()` must be called at least once every 3 LP companion loops (`~30 ms`). Blocking the supervision task for `140 ms` starves the checkpoint counter.
+- **Fix / Rule**: Implemented `co2_sensor_service()` in `main/co2_sensor.c` as a **non-blocking two-phase state machine** (`MEAS_PHASE_IDLE` -> `MEAS_PHASE_HEATING` using `esp_timer_get_time()`). Triggering `BME69X_FORCED_MODE` takes `< 0.5 ms` over I2C; intermediate `10 ms` supervision ticks return immediately while the MOX heater warms up, keeping checkpoint generation well inside the `30 ms` deadline.
+
+### [ISS-008] BME690 First-Sample Heater Stability (`BME69X_HEAT_STAB_MSK`) After Cold Power-On
+- **Iteration**: Iteration 3
+- **Symptom**: On the very first 1–2 forced-mode conversions after cold power-on, the BME690 MOX hotplate may not yet set `BME69X_HEAT_STAB_MSK` (`0x10`) in `data.status`, which would trigger a false `CO2_SENSOR_FAULT_HEAT_STAB` fault lockout at startup.
+- **Root Cause**: Thermal inertia of the cold MEMS hotplate on the first pulse after reset.
+- **Fix / Rule**: Added a 2-sample warm-up grace counter (`s_warmup_discard_remaining = 2`) in `main/co2_sensor.c` before strictly enforcing `BME69X_HEAT_STAB_MSK | BME69X_GASM_VALID_MSK`.
+
+### [ISS-009] Sizing `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS` for Post-Boot Peripheral Initialization
+- **Iteration**: Iteration 3 (Observed on hardware in `terminals/3.txt`)
+- **Symptom**:
+  1. Serial monitor printed `Post-boot BIST: PASS` (`t = 849 ms`), `ShuttleBoard-BME690 initialized at I2C 0x76` (`t = 949 ms`), and `[Loop 1]`..`[Loop 4]` (`t = 949..989 ms`), then disconnected at `t = 995 ms` and repeated.
+  2. Subsequent `idf.py flash` attempts failed with `ERROR: /dev/ttyACM0 failed to connect: [Errno 71] Protocol error`.
+- **Root Cause**:
+  1. Following IEC 60730-1 Annex H execution order, the LP Safety Companion must start and pass Post-Boot BIST (`BIST_HD_BIT_POSTBOOT`) **before** the HP application initializes its external peripherals (`relay_actuator_self_test()`, `co2_sensor_init()`, and in Iteration 5 `ui_dashboard_init()`).
+  2. Once the LP companion sends `BIST_HD_BIT_POSTBOOT`, it immediately arms the `50 ms` LP WDT and enters `bist_hd_companion_loop()`, incrementing `s_checkpoint_miss_count` on every loop (`~25 ms` per loop) even before the first HP checkpoint arrives.
+  3. With `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=3`, the `~80 ms` required by `co2_sensor_init()` (I2C bus init + BME690 soft-reset + 42-byte calibration read) spanned 4 companion loops before `app_main()` entered the runtime loop and emitted its first `bist_hd_checkpoint_reached()`.
+  4. On Loop 4 (`t = 945 ms`), `s_checkpoint_miss_count` exceeded `3`, causing the LP companion to enter `bist_hd_safe_state()` and stop feeding the LP WDT. At `t = 995 ms`, the LP WDT reset the chip (and the internal USB-Serial/JTAG controller `/dev/ttyACM0`).
+- **Fix / Rule**:
+  1. **Kconfig Fix (`sdkconfig.defaults`)**: Keep LP companion startup and the `BIST_HD_BIT_POSTBOOT` gate **before** `relay_actuator_self_test()` and `co2_sensor_init()` in `main/main.c`, and increase `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=15` (`~375 ms` window) so post-boot peripheral initialization (I2C, BME690, and LCD in Iteration 5) completes well within the initial checkpoint deadline while still providing `< 400 ms` fail-closed detection if the HP main loop hangs.
+  2. **Note on `sdkconfig` Regeneration**: When changing values in `sdkconfig.defaults`, delete `sdkconfig` (or run `rm -f sdkconfig && idf.py reconfigure`) so both the HP build and the `ulp_co2_safety` subproject recompile with the new `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS` value.
+  3. **Hardware Recovery from LP WDT Boot-Loop**: Hold the **Boot Button (`GPIO28`)** on the ESP-SensairShuttle while unplugging and replugging the USB-C cable (or toggling the power switch) to enter ROM `DOWNLOAD(UART0/USB)` mode, then run `idf.py -p /dev/ttyACM0 flash monitor`.
+
+### [ISS-010] `LP_CORE_UART_DEFAULT_CONFIG()` Hijacks `GPIO4` (Relay) and `GPIO5` (`BSP_LCD_EN`) into `RTC_GPIO_MODE_INPUT_ONLY`
+- **Iteration**: Iteration 3 (Observed on hardware in `terminals/3.txt` after moving `relay_actuator_set_energized(true)` after Loop 10)
+- **Symptom**:
+  ```text
+  I (1129) co2_safety: [BME690 #1] eCO2=400 ppm (IAQ=25) | T=29.32 C | RH=53.4 % | P=925.3 hPa | Gas=63618 Ohm (base=63618) | plausibility: PASS (fault=0x00)
+  I (1159) co2_safety: HP Audits (CPU/CSR/RAM): PASS [CPU=PASS (0ms), CSR=PASS (0ms), RAM=PASS (10ms)]
+  E (1189) relay_io: Digital I/O readback FAULT on GPIO4: commanded=1 (ENERGIZED), actual=0!
+  ```
+- **Root Cause**:
+  1. In `esp-idf/components/ulp/lp_core/include/lp_core_uart.h`, `LP_CORE_UART_DEFAULT_CONFIG()` on `ESP32-C5` / `ESP32-C6` defines:
+     - `LP_UART_DEFAULT_TX_GPIO_NUM = GPIO_NUM_5`
+     - `LP_UART_DEFAULT_RX_GPIO_NUM = GPIO_NUM_4`
+  2. In `app_main()`, `relay_actuator_init()` ran first (`GPIO4` configured on the HP GPIO matrix), and then `lp_uart_init()` ran `lp_core_uart_init(&cfg)` with `LP_CORE_UART_DEFAULT_CONFIG()`.
+  3. `lp_core_uart_init()` called `rtc_gpio_init(GPIO_NUM_4)` and `rtc_gpio_iomux_input(GPIO_NUM_4, ...)`, which **switched `GPIO4` away from the HP GPIO matrix to the LP_IO / RTC IOMUX in `RTC_GPIO_MODE_INPUT_ONLY`!**
+  4. When `relay_actuator_set_energized(true)` later called `gpio_set_level(GPIO_NUM_4, 1)` on the HP GPIO controller, the physical pad remained disconnected from the HP output driver (`actual=0`), and our IEC 60730 Digital I/O readback check (`relay_actuator_verify_readback()`) caught the exact hardware mux conflict!
+  5. Additionally, `LP_UART_DEFAULT_TX_GPIO_NUM = GPIO_NUM_5` would have hijacked `GPIO5` (`BSP_LCD_EN`) in Iteration 5!
+- **Fix / Rule**:
+  - In `lp_uart_init()`, set `cfg.uart_pin_cfg.tx_io_num = GPIO_NUM_NC`, `rx_io_num = GPIO_NUM_NC`, `rts_io_num = GPIO_NUM_NC`, and `cts_io_num = GPIO_NUM_NC` (`-1`). `lp_uart_config_io()` skips `rtc_gpio_init()` when `pin < 0` while still initializing the LP UART peripheral clock and HAL so LP `ESP_LOG` calls do not hang, leaving `GPIO4` (Relay) and `GPIO5` (`BSP_LCD_EN`) owned exclusively by the HP GPIO controller.
 
 ---
 

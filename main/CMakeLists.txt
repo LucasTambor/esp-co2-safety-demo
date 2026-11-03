@@ -4,11 +4,12 @@
 set(app_sources
     "main.c"
     "relay_actuator.c"
+    "co2_sensor.c"
 )
 
 idf_component_register(SRCS ${app_sources}
                        INCLUDE_DIRS "."
-                       REQUIRES ulp esp-bist esp_driver_gpio
+                       REQUIRES ulp esp-bist esp_driver_gpio esp_timer bme690 i2c_bus
                        WHOLE_ARCHIVE)
 
 ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"
