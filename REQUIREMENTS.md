@@ -20,10 +20,11 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
 | **HAZ-4** | Stack overflow corrupting adjacent `.bss`/`.data` memory | Unbounded recursion, unexpected ISR nesting, excessive local allocation | **H.2.19.6 / H.2.18** | Place deterministic canary words at stack boundaries (`bist_cpu_stack_overflow_init`) and verify integrity every runtime cycle (`bist_cpu_stack_overflow_check`). |
 | **HAZ-5** | HP host processor hang, task starvation, priority inversion, or runaway execution | RTOS deadlock, infinite loop, ISR storm, clock glitch | **H.2.18.10.4** (Windowed watchdog, logical monitoring, temporal supervision) | LP companion challenges HP agent via deterministic Q&A (`BIST_HD_AUDIT_QA`), enforces IRQ latency budget (`<= 5000 us`), verifies monotonic alive checkpoints (`BIST_HD_AUDIT_CHECKPOINT`), and withholds LP WDT feed (`50 ms` timeout) on any violation. |
 | **HAZ-6** | Relay actuator GPIO pin stuck HIGH (shorted to `VDD`), stuck LOW (shorted to `GND`), or output latch mismatch, preventing safe cutoff | External wiring short, ESD pad damage, GPIO peripheral register corruption | **H.2.16.7** (Digital I/O plausibility & readback check) | Configure `GPIO4` (`CONFIG_CO2_RELAY_GPIO`) as `GPIO_MODE_INPUT_OUTPUT` with internal pull-down; wire relay in fail-safe **De-Energize to Trip** polarity; verify `gpio_get_level()` matches commanded state at post-boot and on every runtime cycle prior to emitting `bist_hd_checkpoint_reached()`. |
+| **HAZ-7** | Detached, unpowered, unheated, out-of-range, or frozen environmental/CO2 sensor causing silent under-reporting of hazardous CO2 levels | Disconnected ShuttleBoard-BME690 daughterboard, I2C bus fault (`SDA`/`SCL`), MOX heater failure, ADC/register freeze | **H.2.16.7 / H.2.18** (Input/Sensor plausibility & communication monitoring) | Verify BME690 I2C ACK and `chip_id == 0x61`, verify MOX heater stability (`BME69X_GASM_VALID_MSK | BME69X_HEAT_STAB_MSK`), enforce physical bounds (`T`, `RH`, `P`, `Gas`), detect frozen consecutive samples (`CONFIG_CO2_STUCK_SAMPLE_LIMIT`), and force relay de-energization on any plausibility fault. |
 
 ---
 
-## 3. Safety Requirements Specification (Iterations 1 & 2)
+## 3. Safety Requirements Specification (Iterations 1, 2 & 3)
 
 ### SR-1: CPU & CSR Register Integrity (IEC 60730 H.2.16.5)
 - **Description**: Both the LP RISC-V safety companion and the HP RISC-V application processor shall verify the integrity of general-purpose CPU registers (`x1`–`x31`) and Control and Status Registers (CSRs) against stuck-at and coupling faults.
@@ -60,7 +61,7 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
   - **LP Watchdog Timer (`CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000`)**: Hardware LP WDT configured with a `50 ms` timeout. Only the LP companion feeds `lp_wdt_feed()`.
   - **Q&A Challenge/Response (`CONFIG_ESP_BIST_HD_AUDIT_QA=y`)**: Every runtime loop, the LP companion issues a pseudo-random 32-bit challenge (`BIST_HD_MSG_CHALLENGE`). The HP agent must compute the keyed mixing function `bist_hd_challenge_answer(challenge, seq)` and reply (`BIST_HD_MSG_ANSWER`) within the challenge window (`10 ms`).
   - **Interrupt Latency Audit (`CONFIG_ESP_BIST_HD_AUDIT_IRQ_LATENCY=y`)**: The round-trip Q&A response time is measured against `CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=5000` (`5 ms`).
-  - **Alive Checkpoints (`CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT=y`)**: The HP main supervision loop calls `bist_hd_checkpoint_reached()`. The LP companion verifies strictly monotonic sequence progression within `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=3` companion loops.
+  - **Alive Checkpoints (`CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT=y`)**: The HP main supervision loop calls `bist_hd_checkpoint_reached()`. The LP companion verifies strictly monotonic sequence progression within `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=15` companion loops (sized to cover post-boot peripheral initialization after `BIST_HD_BIT_POSTBOOT` while maintaining `< 400 ms` fault-detection latency).
 - **Fault Reaction**: Any missed or out-of-order checkpoint, wrong or late Q&A answer, exceeded IRQ latency budget, or failed `DIAG_REQ` audit causes the LP companion to invoke `bist_hd_safe_state()` and stop feeding the LP WDT, resetting the SoC within `50 ms`.
 
 ### SR-6: Digital I/O & Fail-Safe Relay Actuator Plausibility (IEC 60730 H.2.16.7)
@@ -69,12 +70,24 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
   - **Fail-Safe Polarity**: The external relay is wired in **De-Energize to Trip** configuration (`GPIO4 = HIGH (1)` energizes the coil for normal operation; `GPIO4 = LOW (0)` or high-Z on reset de-energizes the coil into the safe state).
   - **Pre-BIST Safe Initialization (`relay_actuator_init`)**: Called at the very start of `app_main()` before loading the LP companion. Configures `GPIO4` with `GPIO_MODE_INPUT_OUTPUT` and `GPIO_PULLDOWN_ENABLE`, latching output `LOW (0)` without boot glitches.
   - **Post-Boot Plausibility Self-Test (`relay_actuator_self_test`)**: Verifies `GPIO4` reads back `0` (`LOW`) while de-energized to detect stuck-at-high (`VDD` short) faults without chattering the relay contacts during boot.
+  - **Post-Verification Energization**: The relay remains de-energized (`LOW`) until Post-Boot LP BIST, GPIO4 self-test, BME690 sensor initialization, initial runtime loops, and initial HP `CPU`/`CSR`/`RAM` catalog audits all pass.
   - **Runtime Readback Verification (`relay_actuator_verify_readback`)**: Because `GPIO_MODE_INPUT_OUTPUT` keeps the input pad buffer active while driving the output pin, every supervision cycle reads `gpio_get_level(GPIO_NUM_4)` and compares it to `s_commanded_energized`.
-- **Fault Reaction**: If `relay_actuator_verify_readback()` detects a mismatch between the commanded state and the physical pad level (e.g., `GPIO4` shorted to `GND` while energized, or shorted to `VDD` while de-energized), the HP supervisor immediately calls `relay_actuator_force_safe_state()` (`GPIO4 = 0`) and withholds `bist_hd_checkpoint_reached()`, causing the LP companion to enter `bist_hd_safe_state()` and trigger an LP WDT reset.
+- **Fault Reaction**: If `relay_actuator_verify_readback()` detects a mismatch between the commanded state and the physical pad level, the HP supervisor immediately calls `relay_actuator_force_safe_state()` (`GPIO4 = 0`) and withholds `bist_hd_checkpoint_reached()`, causing the LP companion to enter `bist_hd_safe_state()` and trigger an LP WDT reset.
+
+### SR-7: Environmental & eCO2 Sensor Plausibility Diagnostics (IEC 60730 H.2.16.7 / H.2.18)
+- **Description**: The ShuttleBoard-BME690 environmental and gas sensor on the ESP-SensairShuttle I2C bus (`SDA=GPIO2`, `SCL=GPIO3`, `BM_CS=GPIO10` HIGH, `BM_SDO=GPIO9` LOW) shall undergo continuous communication, heater stability, physical range, and frozen-sample plausibility checks without blocking the 10 ms LP/HP supervision loop.
+- **Implementation**:
+  - **Non-Blocking Forced-Mode State Machine (`co2_sensor_service`)**: Triggers a forced measurement (`320 C` MOX heater for `100 ms`), returns immediately on intermediate 10 ms supervision ticks while the heater stabilizes, and reads back the completed sample once `s_meas_wait_us` (`~140 ms`) elapses.
+  - **Communication & Identity Check (`CO2_SENSOR_FAULT_I2C_COMM`, `CO2_SENSOR_FAULT_CHIP_ID`)**: Verifies I2C ACK on `0x76` (with `0x77` fallback), `bme69x_get_data()` return code, `BME69X_NEW_DATA_MSK`, and `chip_id == 0x61` (`BME69X_CHIP_ID`).
+  - **Heater & Gas Measurement Validity (`CO2_SENSOR_FAULT_GAS_VALID`, `CO2_SENSOR_FAULT_HEAT_STAB`)**: Verifies `BME69X_GASM_VALID_MSK` and `BME69X_HEAT_STAB_MSK` in `data.status` (after a 2-sample power-on heater warm-up allowance).
+  - **Physical Bounds Plausibility (`CO2_SENSOR_FAULT_RANGE`)**: Verifies `-40.0 C <= T <= 85.0 C`, `0.0 % <= RH <= 100.0 %`, `300.0 hPa <= P <= 1100.0 hPa`, and `500 Ohm <= Gas <= 50 MOhm`.
+  - **Stuck-Sensor Detection (`CO2_SENSOR_FAULT_STUCK`)**: Flags a fault if `T`, `RH`, `P`, and `Gas` remain bit-for-bit identical for `CONFIG_CO2_STUCK_SAMPLE_LIMIT` (`15`) consecutive samples.
+  - **Humidity-Compensated eCO2 Calculation (`compute_eco2_and_iaq`)**: Computes equivalent CO2 (`400..5000 ppm`) and IAQ (`0..500`) from the humidity-compensated MOX gas resistance ratio against an adaptive clean-air baseline.
+- **Fault Reaction**: Any sensor communication failure or plausibility fault (`fault_mask != 0`) causes the HP supervisor to immediately de-energize the relay (`relay_actuator_force_safe_state()`) and withhold `bist_hd_checkpoint_reached()`.
 
 ---
 
-## 4. Traceability Summary (Iterations 1 & 2)
+## 4. Traceability Summary (Iterations 1, 2 & 3)
 
 | Requirement ID | IEC 60730 Clause | Kconfig Symbol(s) | Source File(s) & Function(s) | Verification Method |
 | :--- | :--- | :--- | :--- | :--- |
@@ -84,3 +97,4 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
 | **SR-4** | H.2.19.6 / H.2.18 | `CONFIG_ESP_BIST_STACK_TEST` | `main/ulp/main.c`, `main/main.c` (`log_runtime_bist`) | Verify runtime `STACK=OK` in every logged runtime supervision cycle. |
 | **SR-5** | H.2.18.10.4 | `CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000`, `CONFIG_ESP_BIST_HD_AUDIT_QA`, `CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT`, `CONFIG_ESP_BIST_HD_AUDIT_IRQ_LATENCY` | `main/ulp/main.c` (`bist_hd_safe_state`), `main/main.c` (`bist_hd_agent_start`, `bist_hd_checkpoint_reached`) | Verify continuous runtime loops execute without `safe_state` or LP WDT resets. |
 | **SR-6** | H.2.16.7 | `CONFIG_CO2_RELAY_GPIO=4` | `main/relay_actuator.c` (`relay_actuator_init`, `relay_actuator_self_test`, `relay_actuator_set_energized`, `relay_actuator_verify_readback`, `relay_actuator_force_safe_state`), `main/main.c` | Verify `Post-boot I/O self-test: PASS`, `Relay[GPIO4]=ENERGIZED (readback=1, relay_readback: PASS)`, and fault lockout when `GPIO4` is shorted to `GND` (Exercise 3). |
+| **SR-7** | H.2.16.7 / H.2.18 | `CONFIG_CO2_I2C_SDA_GPIO=2`, `CONFIG_CO2_I2C_SCL_GPIO=3`, `CONFIG_CO2_SHUTTLE_CS_GPIO=10`, `CONFIG_CO2_SHUTTLE_SDO_GPIO=9`, `CONFIG_CO2_SAMPLE_PERIOD_MS=1000`, `CONFIG_CO2_STUCK_SAMPLE_LIMIT=15` | `main/co2_sensor.c` (`co2_sensor_init`, `co2_sensor_service`, `validate_sample_plausibility`, `compute_eco2_and_iaq`), `main/main.c` | Verify `ShuttleBoard-BME690 initialized at I2C 0x76 (chip_id=0x61)` and periodic `[BME690 #N] eCO2=... ppm ... | plausibility: PASS (fault=0x00)` logs; remove daughterboard to verify `SENSOR_FAULT` cutoff. |
