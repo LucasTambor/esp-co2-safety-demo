@@ -1,0 +1,16 @@
+menu "IEC 60730 CO2 Safety Demo Configuration"
+
+    config CO2_RELAY_GPIO
+        int "Fail-Safe Relay Actuator GPIO Pin"
+        range 0 28
+        default 4
+        help
+            GPIO pin on the ESP-SensairShuttle 4-pin External Pin Interface
+            used to drive the fail-safe relay coil.
+            Default is GPIO4 (Note: GPIO5 is reserved for BSP_LCD_EN).
+
+            Fail-safe polarity:
+            - HIGH (1): Relay coil energized (Normal / Safe to operate)
+            - LOW  (0): Relay coil de-energized (Tripped / Safe State)
+
+endmenu

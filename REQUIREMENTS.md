@@ -19,10 +19,11 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
 | **HAZ-3** | Silent corruption of safety state variables, stack frames, or mailbox buffers in volatile SRAM | Stuck-at, transition, or coupling faults in LP SRAM or HP internal SRAM | **H.2.19.6** (Variable memory check: March X / March A / Abraham) | Run full March X + Abraham test at boot and windowed non-destructive March A + Abraham tests at runtime across LP SRAM and HP internal SRAM (`_bist_hd_ram_start`..`_bist_hd_ram_end`). |
 | **HAZ-4** | Stack overflow corrupting adjacent `.bss`/`.data` memory | Unbounded recursion, unexpected ISR nesting, excessive local allocation | **H.2.19.6 / H.2.18** | Place deterministic canary words at stack boundaries (`bist_cpu_stack_overflow_init`) and verify integrity every runtime cycle (`bist_cpu_stack_overflow_check`). |
 | **HAZ-5** | HP host processor hang, task starvation, priority inversion, or runaway execution | RTOS deadlock, infinite loop, ISR storm, clock glitch | **H.2.18.10.4** (Windowed watchdog, logical monitoring, temporal supervision) | LP companion challenges HP agent via deterministic Q&A (`BIST_HD_AUDIT_QA`), enforces IRQ latency budget (`<= 5000 us`), verifies monotonic alive checkpoints (`BIST_HD_AUDIT_CHECKPOINT`), and withholds LP WDT feed (`50 ms` timeout) on any violation. |
+| **HAZ-6** | Relay actuator GPIO pin stuck HIGH (shorted to `VDD`), stuck LOW (shorted to `GND`), or output latch mismatch, preventing safe cutoff | External wiring short, ESD pad damage, GPIO peripheral register corruption | **H.2.16.7** (Digital I/O plausibility & readback check) | Configure `GPIO4` (`CONFIG_CO2_RELAY_GPIO`) as `GPIO_MODE_INPUT_OUTPUT` with internal pull-down; wire relay in fail-safe **De-Energize to Trip** polarity; verify `gpio_get_level()` matches commanded state at post-boot and on every runtime cycle prior to emitting `bist_hd_checkpoint_reached()`. |
 
 ---
 
-## 3. Safety Requirements Specification (Iteration 1: Foundation & ESP-BIST)
+## 3. Safety Requirements Specification (Iterations 1 & 2)
 
 ### SR-1: CPU & CSR Register Integrity (IEC 60730 H.2.16.5)
 - **Description**: Both the LP RISC-V safety companion and the HP RISC-V application processor shall verify the integrity of general-purpose CPU registers (`x1`–`x31`) and Control and Status Registers (CSRs) against stuck-at and coupling faults.
@@ -62,9 +63,18 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
   - **Alive Checkpoints (`CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT=y`)**: The HP main supervision loop calls `bist_hd_checkpoint_reached()`. The LP companion verifies strictly monotonic sequence progression within `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=3` companion loops.
 - **Fault Reaction**: Any missed or out-of-order checkpoint, wrong or late Q&A answer, exceeded IRQ latency budget, or failed `DIAG_REQ` audit causes the LP companion to invoke `bist_hd_safe_state()` and stop feeding the LP WDT, resetting the SoC within `50 ms`.
 
+### SR-6: Digital I/O & Fail-Safe Relay Actuator Plausibility (IEC 60730 H.2.16.7)
+- **Description**: The relay actuator digital output (`CONFIG_CO2_RELAY_GPIO`, default `GPIO4`) shall default to the de-energized safe state (`LOW` / `0V`) on reset, boot, or fault, and its physical pad voltage shall be verified against the commanded output latch on every supervision cycle.
+- **Implementation**:
+  - **Fail-Safe Polarity**: The external relay is wired in **De-Energize to Trip** configuration (`GPIO4 = HIGH (1)` energizes the coil for normal operation; `GPIO4 = LOW (0)` or high-Z on reset de-energizes the coil into the safe state).
+  - **Pre-BIST Safe Initialization (`relay_actuator_init`)**: Called at the very start of `app_main()` before loading the LP companion. Configures `GPIO4` with `GPIO_MODE_INPUT_OUTPUT` and `GPIO_PULLDOWN_ENABLE`, latching output `LOW (0)` without boot glitches.
+  - **Post-Boot Plausibility Self-Test (`relay_actuator_self_test`)**: Verifies `GPIO4` reads back `0` (`LOW`) while de-energized to detect stuck-at-high (`VDD` short) faults without chattering the relay contacts during boot.
+  - **Runtime Readback Verification (`relay_actuator_verify_readback`)**: Because `GPIO_MODE_INPUT_OUTPUT` keeps the input pad buffer active while driving the output pin, every supervision cycle reads `gpio_get_level(GPIO_NUM_4)` and compares it to `s_commanded_energized`.
+- **Fault Reaction**: If `relay_actuator_verify_readback()` detects a mismatch between the commanded state and the physical pad level (e.g., `GPIO4` shorted to `GND` while energized, or shorted to `VDD` while de-energized), the HP supervisor immediately calls `relay_actuator_force_safe_state()` (`GPIO4 = 0`) and withholds `bist_hd_checkpoint_reached()`, causing the LP companion to enter `bist_hd_safe_state()` and trigger an LP WDT reset.
+
 ---
 
-## 4. Traceability Summary (Iteration 1)
+## 4. Traceability Summary (Iterations 1 & 2)
 
 | Requirement ID | IEC 60730 Clause | Kconfig Symbol(s) | Source File(s) & Function(s) | Verification Method |
 | :--- | :--- | :--- | :--- | :--- |
@@ -73,3 +83,4 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
 | **SR-3** | H.2.19.6 | `CONFIG_ESP_BIST_MEMORY_RAM_TEST`, `CONFIG_ESP_BIST_RAM_PARTITION_SIZE=64`, `CONFIG_ESP_BIST_HD_AUDIT_RAM` | `main/ulp/main.c`, `main/main.c` (`verify_postboot_bist`, `log_runtime_bist`, `check_hp_audits`) | Verify `RAM_MARCH_X: PASS`, `RAM_ABRAHAM: PASS`, runtime `MARCH_A=OK ABRAHAM=OK`, and `RAM=PASS`. |
 | **SR-4** | H.2.19.6 / H.2.18 | `CONFIG_ESP_BIST_STACK_TEST` | `main/ulp/main.c`, `main/main.c` (`log_runtime_bist`) | Verify runtime `STACK=OK` in every logged runtime supervision cycle. |
 | **SR-5** | H.2.18.10.4 | `CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000`, `CONFIG_ESP_BIST_HD_AUDIT_QA`, `CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT`, `CONFIG_ESP_BIST_HD_AUDIT_IRQ_LATENCY` | `main/ulp/main.c` (`bist_hd_safe_state`), `main/main.c` (`bist_hd_agent_start`, `bist_hd_checkpoint_reached`) | Verify continuous runtime loops execute without `safe_state` or LP WDT resets. |
+| **SR-6** | H.2.16.7 | `CONFIG_CO2_RELAY_GPIO=4` | `main/relay_actuator.c` (`relay_actuator_init`, `relay_actuator_self_test`, `relay_actuator_set_energized`, `relay_actuator_verify_readback`, `relay_actuator_force_safe_state`), `main/main.c` | Verify `Post-boot I/O self-test: PASS`, `Relay[GPIO4]=ENERGIZED (readback=1, relay_readback: PASS)`, and fault lockout when `GPIO4` is shorted to `GND` (Exercise 3). |

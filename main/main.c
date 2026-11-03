@@ -5,16 +5,21 @@
  */
 
 /*
- * Iteration 1: ESP-BIST LP/HP Supervision Foundation
+ * Iteration 2: Fail-Safe Relay Actuator & Digital I/O Readback Diagnostics
  *
  * Industrial IEC 60730 Class B CO2 Sensor & Fail-Safe Relay Demo
  * Target: ESP-SensairShuttle (ESP32-C5)
  *
- * This module boots the LP-core Safety Companion, starts the HP-core Host
- * Diagnostic Agent (HDA), verifies all Post-Boot BIST checks pass before
- * permitting normal operation, and runs the periodic supervision loop
- * reporting Runtime LP BIST bitmasks, HP-core catalog audits (CPU, CSR, RAM),
- * and alive checkpoints.
+ * This module:
+ *  1. Initializes the fail-safe relay on GPIO4 in the de-energized (LOW) safe
+ *     state immediately at boot before LP companion startup.
+ *  2. Boots the LP-core Safety Companion and starts the HP-core Host Diagnostic
+ *     Agent (HDA).
+ *  3. Verifies all Post-Boot LP BIST checks and the GPIO4 Digital I/O self-test
+ *     pass before energizing the relay coil (GPIO4 = HIGH).
+ *  4. Runs the continuous supervision loop verifying Runtime LP BIST, HP catalog
+ *     audits (CPU, CSR, RAM), and cycle-by-cycle physical GPIO4 pad readback
+ *     before emitting alive checkpoints (bist_hd_checkpoint_reached()).
  */
 
 #include <stdio.h>
@@ -30,6 +35,7 @@
 #include "freertos/task.h"
 #include "bist_hd_agent.h"
 #include "bist_hd_protocol.h"
+#include "relay_actuator.h"
 
 static const char *TAG = "co2_safety";
 
@@ -70,7 +76,7 @@ static bool verify_postboot_bist(uint32_t result)
     bool flash   = (result & BIST_HD_BIT_FLASH) != 0;
     bool all_ok  = (result & BIST_HD_POSTBOOT_ALL_PASS) == BIST_HD_POSTBOOT_ALL_PASS;
 
-    ESP_LOGI(TAG, "=== Post-Boot LP BIST Results (0x%08" PRIx32 ") ===", result);
+    ESP_LOGI(TAG, "=== Post-Boot LP BIST Results (%08" PRIx32 "h) ===", result);
     ESP_LOGI(TAG, "  CPU_REG   : %s", cpu_reg ? "PASS" : "FAIL");
     ESP_LOGI(TAG, "  CPU_CSR   : %s", cpu_csr ? "PASS" : "FAIL");
     ESP_LOGI(TAG, "  RAM_MARCH_X: %s", ram_x   ? "PASS" : "FAIL");
@@ -107,11 +113,11 @@ static bool check_hp_audits(bool log_results)
     return all_ok;
 }
 
-static void log_runtime_bist(uint32_t loop_idx, uint32_t status)
+static void log_runtime_bist(uint32_t loop_idx, uint32_t status, const relay_actuator_status_t *relay_st)
 {
     bool all_ok = (status & BIST_HD_RUNTIME_ALL_PASS) == BIST_HD_RUNTIME_ALL_PASS;
 
-    ESP_LOGI(TAG, "[Loop %" PRIu32 "] Runtime BIST: %s (mask=0x%08" PRIx32 " CPU=%s CSR=%s MARCH_A=%s ABRAHAM=%s STACK=%s)",
+    ESP_LOGI(TAG, "[Loop %" PRIu32 "] Runtime BIST: %s (mask=%08" PRIx32 "h CPU=%s CSR=%s MARCH_A=%s ABRAHAM=%s STACK=%s) | Relay[GPIO%d]=%s (readback=%d, relay_readback: %s)",
              loop_idx,
              all_ok ? "PASS" : "FAIL",
              status,
@@ -119,7 +125,11 @@ static void log_runtime_bist(uint32_t loop_idx, uint32_t status)
              (status & BIST_HD_BIT_CPU_CSR) ? "OK" : "ERR",
              (status & BIST_HD_BIT_RAM_A)   ? "OK" : "ERR",
              (status & BIST_HD_BIT_ABRAHAM) ? "OK" : "ERR",
-             (status & BIST_HD_BIT_STACK)   ? "OK" : "ERR");
+             (status & BIST_HD_BIT_STACK)   ? "OK" : "ERR",
+             relay_st->gpio_num,
+             relay_st->commanded_energized ? "ENERGIZED" : "DE-ENERGIZED",
+             relay_st->actual_pin_level,
+             relay_st->readback_ok ? "PASS" : "FAIL");
 }
 
 void app_main(void)
@@ -127,10 +137,17 @@ void app_main(void)
     uint32_t status = 0;
     int err;
 
+    /* 0. Immediately place Relay Actuator in De-Energized (LOW) Safe State */
+    if (relay_actuator_init() != ESP_OK) {
+        ESP_LOGE(TAG, "Relay GPIO initialization fault! Halting in safe state.");
+        relay_actuator_force_safe_state();
+        return;
+    }
+
     vTaskDelay(pdMS_TO_TICKS(500));
 
     ESP_LOGI(TAG, "==========================================================");
-    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Iteration 1");
+    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo");
     ESP_LOGI(TAG, "==========================================================");
 
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_causes();
@@ -146,35 +163,68 @@ void app_main(void)
     err = bist_hd_agent_start();
     if (err != 0) {
         ESP_LOGE(TAG, "Failed to start Host Diagnostic Agent: %d", err);
+        relay_actuator_force_safe_state();
         return;
     }
     ESP_LOGI(TAG, "Host Diagnostic Agent started (AGENT_READY sent)");
 
-    /* 1. Post-Boot BIST Gate */
+    /* 1. Post-Boot BIST & Digital I/O Self-Test Gate */
     err = bist_hd_agent_wait_lp_status(&status, BIST_HD_BIT_POSTBOOT, MAILBOX_TIMEOUT_MS);
     if (err != 0) {
         ESP_LOGE(TAG, "Post-boot BIST: TIMEOUT waiting for LP companion");
+        relay_actuator_force_safe_state();
         return;
     }
     if (!verify_postboot_bist(status)) {
-        ESP_LOGE(TAG, "Post-boot BIST failed! Refusing to enter normal operation.");
+        ESP_LOGE(TAG, "Post-boot BIST failed! Keeping relay de-energized.");
+        relay_actuator_force_safe_state();
+        return;
+    }
+    if (relay_actuator_self_test() != ESP_OK) {
+        ESP_LOGE(TAG, "Relay Digital I/O self-test failed! Keeping relay de-energized.");
+        relay_actuator_force_safe_state();
         return;
     }
 
-    /* 2. Initial Runtime BIST & Host Audit Verification */
+    /* Post-Boot BIST and I/O checks passed -> Energize Fail-Safe Relay (Normal State) */
+    if (relay_actuator_set_energized(true) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to energize relay (readback mismatch on GPIO)! Entering safe state.");
+        relay_actuator_force_safe_state();
+        return;
+    }
+    ESP_LOGI(TAG, "Fail-Safe Relay ENERGIZED (GPIO HIGH) - Normal Operation Permitted");
+
+    /* 2. Initial Runtime BIST, I/O Readback & Host Audit Verification */
     uint32_t loop_count = 0;
+    relay_actuator_status_t relay_st = {0};
+
     for (int i = 1; i <= INITIAL_VERIFICATION_LOOPS; i++) {
         err = bist_hd_agent_wait_lp_status(&status, BIST_HD_BIT_RUNTIME, MAILBOX_TIMEOUT_MS);
         if (err != 0) {
             ESP_LOGE(TAG, "Runtime BIST timeout on loop %d", i);
+            relay_actuator_force_safe_state();
             return;
         }
         loop_count++;
-        log_runtime_bist(loop_count, status);
+
+        bool io_ok = relay_actuator_verify_readback(&relay_st);
+        bool lp_ok = (status & BIST_HD_RUNTIME_ALL_PASS) == BIST_HD_RUNTIME_ALL_PASS;
+        log_runtime_bist(loop_count, status, &relay_st);
+
+        if (!io_ok || !lp_ok) {
+            ESP_LOGE(TAG, "Safety check failed during initial verification! Withholding checkpoint.");
+            relay_actuator_force_safe_state();
+            break;
+        }
+
         bist_hd_checkpoint_reached();
     }
 
-    (void)check_hp_audits(true);
+    if (!check_hp_audits(true)) {
+        ESP_LOGE(TAG, "Initial HP catalog audits failed! Forcing relay safe state.");
+        relay_actuator_force_safe_state();
+    }
+
     ESP_ERROR_CHECK(esp_sleep_enable_ulp_wakeup());
 
     /* 3. Continuous Supervision Loop */
@@ -182,14 +232,27 @@ void app_main(void)
         err = bist_hd_agent_wait_lp_status(&status, BIST_HD_BIT_RUNTIME, MAILBOX_TIMEOUT_MS);
         if (err == 0) {
             loop_count++;
+            bool io_ok = relay_actuator_verify_readback(&relay_st);
+            bool lp_ok = (status & BIST_HD_RUNTIME_ALL_PASS) == BIST_HD_RUNTIME_ALL_PASS;
             bool should_log = (loop_count % SUPERVISION_LOG_EVERY_N) == 0;
-            if (should_log) {
-                log_runtime_bist(loop_count, status);
-                (void)check_hp_audits(true);
+            bool hp_ok = check_hp_audits(should_log);
+
+            if (should_log || !io_ok || !lp_ok || !hp_ok) {
+                log_runtime_bist(loop_count, status, &relay_st);
             }
-            bist_hd_checkpoint_reached();
+
+            if (io_ok && lp_ok && hp_ok) {
+                bist_hd_checkpoint_reached();
+            } else {
+                ESP_LOGE(TAG, "Safety invariant violated (lp=%d hp=%d io=%d)! De-energizing relay and withholding checkpoint.",
+                         lp_ok, hp_ok, io_ok);
+                relay_actuator_force_safe_state();
+                /* Keep loop alive without calling bist_hd_checkpoint_reached() so LP companion
+                 * detects the missed checkpoint deadline and triggers an LP WDT hardware reset. */
+            }
         } else {
-            ESP_LOGE(TAG, "Runtime BIST status timeout!");
+            ESP_LOGE(TAG, "Runtime BIST status timeout! Forcing relay safe state.");
+            relay_actuator_force_safe_state();
         }
     }
 }

@@ -8,12 +8,12 @@ An end-to-end tutorial and reference application demonstrating how to build an *
 
 ### 1.1 Why IEC 60730 Class B Matters for Environmental & HVAC Controls
 
-Industrial and commercial HVAC controllers, demand-controlled ventilation (DCV) dampers, and indoor air quality (IAQ) safety shutoffs rely on embedded microcontrollers to monitor CO2 concentration and actuate ventilation or cutoff relays. Under **IEC 60730-1 Annex H (Class B)**, the control software must prevent unsafe operation even in the presence of single-point hardware faults in the MCU—such as stuck CPU registers, corrupted SRAM bits, bit-rot in Flash, stack overflows, or a hung RTOS task on the main processor.
+Industrial and commercial HVAC controllers, demand-controlled ventilation (DCV) dampers, and indoor air quality (IAQ) safety shutoffs rely on embedded microcontrollers to monitor CO2 concentration and actuate ventilation or cutoff relays. Under **IEC 60730-1 Annex H (Class B)**, the control software must prevent unsafe operation even in the presence of single-point hardware faults in the MCU—such as stuck CPU registers, corrupted SRAM bits, bit-rot in Flash, stack overflows, shorted I/O pins, or a hung RTOS task on the main processor.
 
 ### 1.2 Dual-Core Asymmetric Safety Architecture on ESP32-C5
 
 The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC-V processors on a single die:
-1. **HP-Core (High-Performance 32-bit RISC-V @ 240 MHz)**: Runs ESP-IDF and FreeRTOS (Quality Managed / QM environment), handling sensor drivers, control state machines, UI rendering, and the **ESP-BIST Host Diagnostic Agent (HDA)**.
+1. **HP-Core (High-Performance 32-bit RISC-V @ 240 MHz)**: Runs ESP-IDF and FreeRTOS (Quality Managed / QM environment), handling sensor drivers, control state machines, UI rendering, digital I/O readback checks, and the **ESP-BIST Host Diagnostic Agent (HDA)**.
 2. **LP-Core (Low-Power 32-bit RISC-V Co-Processor)**: Runs bare-metal deterministic firmware in dedicated LP SRAM (`16 KB`), acting as the **ESP-BIST Safety Companion**.
 
 ```mermaid
@@ -29,15 +29,17 @@ flowchart TB
 
         subgraph HPCore["HP-Core RISC-V @ 240 MHz (FreeRTOS / ESP-IDF)"]
             HDA["Host Diagnostic Agent (HDA)<br/>Q&A Responder + HP CPU/CSR/RAM Audits"]
-            SUP["Application Supervision Loop<br/>Post-Boot Gate + Alive Checkpoints"]
+            SUP["Application Supervision Loop<br/>Post-Boot Gate + I/O Readback + Alive Checkpoints"]
+            RELAY["Fail-Safe Relay Driver (GPIO4)<br/>GPIO_MODE_INPUT_OUTPUT + Pad Readback"]
             SUP -->|"bist_hd_checkpoint_reached()"| HDA
+            SUP -->|"Energize / Verify Pad Level"| RELAY
         end
 
         LPCOMP <-->|"PMU Software Mailbox + IRQ<br/>Tagged 4-Word Frames (0xB5)"| HDA
     end
 ```
 
-### 1.3 What ESP-BIST Verifies
+### 1.3 What ESP-BIST & Application Diagnostics Verify
 
 | Subsystem | Post-Boot Test | Runtime Periodic Test | IEC 60730-1 Clause |
 | :--- | :--- | :--- | :--- |
@@ -49,6 +51,54 @@ flowchart TB
 | **HP CPU & CSRs** | — | `BIST_HD_AUDIT_CPU` & `BIST_HD_AUDIT_CSR` | H.2.16.5 |
 | **HP Internal SRAM** | — | Windowed `BIST_HD_AUDIT_RAM` (`March A`) | H.2.19.6 |
 | **HP Liveness & Timing** | `AGENT_READY` (`0xCAFECAFE`) Handshake | Keyed Q&A Challenge, IRQ Latency (`<= 5 ms`), Monotonic Checkpoints | H.2.18.10.4 |
+| **Digital I/O (`GPIO4`)** | `relay_actuator_self_test()` (Stuck-High Check) | `relay_actuator_verify_readback()` (`GPIO_MODE_INPUT_OUTPUT` Pad Readback) | H.2.16.7 |
+
+---
+
+## Part 2: Hardware Setup & Fail-Safe Relay Wiring on ESP-SensairShuttle
+
+### 2.1 External Pin Interface on ESP-SensairShuttle
+
+The **ESP-SensairShuttle v1.0** mainboard provides a 4-pin **External Pin Interface** header on the side of the board with the following pinout (from top to bottom):
+
+| Pin | Signal | Notes |
+| :---: | :--- | :--- |
+| **1** | `GPIO5` | Reserved on-board for LCD power control (`BSP_LCD_EN` / `PWR_CTRL`); R14 is not populated by default. **Do not use for external relay.** |
+| **2** | **`GPIO4`** | **Fail-Safe Relay Actuator Control Output (`CONFIG_CO2_RELAY_GPIO=4`)** |
+| **3** | `VDD` (`3.3V`) | Logic supply for optocoupler / transistor relay driver stage |
+| **4** | `GND` | Common Ground |
+
+### 2.2 Fail-Safe Relay Wiring ("De-Energize to Trip")
+
+In safety-critical industrial controls (IEC 60730 / IEC 61508), an actuator must never rely on active software intervention or active power to reach its safe state. Therefore, the relay is wired in a **Fail-Safe (De-Energized = Safe State)** configuration:
+
+```mermaid
+flowchart LR
+    subgraph Shuttle["ESP-SensairShuttle (ESP32-C5)"]
+        GPIO4["Pin 2: GPIO4<br/>(INPUT_OUTPUT + Pull-Down)"]
+        VDD["Pin 3: VDD (3.3V)"]
+        GND["Pin 4: GND"]
+    end
+
+    subgraph RelayMod["3.3V Relay Driver Module"]
+        IN["IN (Active-HIGH Driver)"]
+        VCC["VCC"]
+        RGND["GND"]
+        COIL["Relay Coil"]
+        COM["COM Contact"]
+        NO["NO (Normally Open) Contact"]
+    end
+
+    GPIO4 -->|"HIGH (3.3V) = Normal<br/>LOW (0V) / Hi-Z = Safe State"| IN
+    VDD --> VCC
+    GND --> RGND
+    IN --> COIL
+    COM ---|"CLOSED only when GPIO4 = HIGH"| NO
+```
+
+- **During Boot, Reset, Power Loss, or LP WDT Bite**: `GPIO4` is in high-impedance with an internal pull-down (or actively driven `LOW`). The relay coil is **de-energized**, and the **Normally Open (`NO`)** load contact remains **OPEN (Safe State)**.
+- **During Normal Supervised Operation**: Only after the LP companion passes all Post-Boot BIST checks (`CPU`, `CSR`, `RAM March-X`, `Abraham`, `Flash CRC`) and `relay_actuator_self_test()` confirms `GPIO4` is not shorted high does the HP supervisor drive `GPIO4 = HIGH (1)`, energizing the relay coil and closing the `NO` contact.
+- **On Any Runtime Fault or High-CO2 Alarm**: The HP supervisor immediately drives `GPIO4 = LOW (0)` (`relay_actuator_force_safe_state()`). If the HP core hangs or fails an audit, the LP companion stops feeding the 50 ms LP WDT, resetting the SoC and dropping `GPIO4` back to `LOW` automatically.
 
 ---
 
@@ -59,18 +109,22 @@ flowchart TB
 - **ESP-IDF `v6.2`** installed and exported in your shell environment.
 - **ESP-SensairShuttle** development board (`ESP32-C5-WROOM-1-N16R8`).
 
-### 3.2 Project Layout (Iteration 1)
+### 3.2 Project Layout (Iteration 2)
 
 ```text
 esp-co2-safety-demo/
 ├── CMakeLists.txt
 ├── sdkconfig.defaults
+├── JOURNAL.md
 ├── REQUIREMENTS.md
 ├── README.md
 └── main/
     ├── CMakeLists.txt
+    ├── Kconfig.projbuild
     ├── idf_component.yml
     ├── main.c
+    ├── relay_actuator.c
+    ├── relay_actuator.h
     └── ulp/
         ├── CMakeLists.txt
         └── main.c
@@ -124,15 +178,19 @@ CONFIG_ESP_BIST_HD_AUDIT_CSR=y
 CONFIG_ESP_BIST_HD_AUDIT_RAM=y
 ```
 
-### 3.5 Registering the ULP Sub-Project in `main/CMakeLists.txt`
+### 3.5 Registering Sources & ULP Sub-Project in `main/CMakeLists.txt`
 
-The HP `main/CMakeLists.txt` registers `main.c` with `WHOLE_ARCHIVE` (ensuring linker symbols used by ESP-BIST audits remain retained) and attaches the LP companion subproject using `${ESP_BIST_LP_LINKER_LAYOUT}`:
+The HP `main/CMakeLists.txt` registers `main.c` and `relay_actuator.c` with `WHOLE_ARCHIVE` (ensuring linker symbols used by ESP-BIST audits remain retained) and attaches the LP companion subproject using `${ESP_BIST_LP_LINKER_LAYOUT}`:
 
 ```cmake
-set(app_sources "main.c")
+set(app_sources
+    "main.c"
+    "relay_actuator.c"
+)
 
 idf_component_register(SRCS ${app_sources}
-                       REQUIRES ulp esp-bist
+                       INCLUDE_DIRS "."
+                       REQUIRES ulp esp-bist esp_driver_gpio
                        WHOLE_ARCHIVE)
 
 ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"
@@ -141,9 +199,11 @@ ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"
 
 ---
 
-## Step 4.1: LP Safety Companion & HP Host Diagnostics Foundation
+## Part 4: Step-by-Step Firmware Walkthrough
 
-### 4.1.1 LP Companion Build & Post-Build CRC Injection (`main/ulp/CMakeLists.txt`)
+### Step 4.1: LP Safety Companion & HP Host Diagnostics Foundation
+
+#### 4.1.1 LP Companion Build & Post-Build CRC Injection (`main/ulp/CMakeLists.txt`)
 
 Inside `main/ulp/CMakeLists.txt`, the ULP subproject adds `${BIST_ROOT_DIR}/src/bist`, links against `bist_esp`, and calls `bist_add_crc_postbuild(${ULP_APP_NAME})`:
 
@@ -158,7 +218,7 @@ bist_add_crc_postbuild(${ULP_APP_NAME})
 
 During the build, `bist_add_crc_postbuild()` runs `calculate_crc32.py` on the linked ELF (`ulp_co2_safety.elf`) to patch the `.flash.text` and `.flash.rodata` CRC-32 values directly into `ulp_co2_safety.bin`.
 
-### 4.1.2 LP Companion Firmware (`main/ulp/main.c`)
+#### 4.1.2 LP Companion Firmware (`main/ulp/main.c`)
 
 The LP-core firmware initializes the companion via `bist_hd_companion_init()`, which:
 1. Initializes the PMU software mailbox and waits for `BIST_HD_MSG_AGENT_READY` from the HP core.
@@ -170,18 +230,37 @@ In its main loop, `bist_hd_companion_loop()` feeds the LP WDT, drains alive chec
 
 We also override the weak `bist_hd_safe_state()` hook in `main/ulp/main.c` so that any diagnostic fault logs an explicit safe-state transition, sends `BIST_HD_MSG_SAFE_STATE_NOTIFY` to the HP host, and halts WDT feeding so the LP WDT resets the chip.
 
-### 4.1.3 HP Host Supervision Loop (`main/main.c`)
+---
 
-On the HP core, `app_main()`:
-1. Initializes the LP UART (`lp_core_uart_init`) so LP companion logs appear on the main console.
-2. Loads and starts `ulp_co2_safety.bin` on the LP core (`ulp_lp_core_load_binary` + `ulp_lp_core_run`).
-3. Starts the Host Diagnostic Agent (`bist_hd_agent_start()`), which spawns the high-priority worker task that answers Q&A challenges and executes HP `CPU`, `CSR`, and `RAM` audits.
-4. Waits for `BIST_HD_BIT_POSTBOOT` and verifies `(status & BIST_HD_POSTBOOT_ALL_PASS) == BIST_HD_POSTBOOT_ALL_PASS` before entering normal runtime supervision.
-5. Periodically waits for `BIST_HD_BIT_RUNTIME`, inspects HP catalog audit results via `bist_hd_agent_audit_get()`, and calls `bist_hd_checkpoint_reached()`.
+### Step 4.2: Fail-Safe Relay Driver with Digital I/O Readback Diagnostics (`main/relay_actuator.c`)
+
+Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, digital output pins that control safety-related actuators must be verified to ensure the physical pin voltage matches the software's commanded state. If only `GPIO_MODE_OUTPUT` is used on ESP32-C5, `gpio_get_level()` always returns `0` because the input pad buffer is disabled.
+
+In `main/relay_actuator.c`, we configure `GPIO4` (`CONFIG_CO2_RELAY_GPIO`) using **`GPIO_MODE_INPUT_OUTPUT`** with internal pull-down enabled:
+
+```c
+/* Drive output latch LOW before enabling output driver to prevent any boot glitch */
+ESP_ERROR_CHECK(gpio_set_level(pin, 0));
+
+gpio_config_t io_conf = {
+    .pin_bit_mask = (1ULL << pin),
+    /* INPUT_OUTPUT enables both the output driver and the input pad receiver
+     * so gpio_get_level() reads the actual physical pad voltage (IEC 60730 H.2.16.7). */
+    .mode = GPIO_MODE_INPUT_OUTPUT,
+    .pull_up_en = GPIO_PULLUP_DISABLE,
+    .pull_down_en = GPIO_PULLDOWN_ENABLE,
+    .intr_type = GPIO_INTR_DISABLE,
+};
+```
+
+This enables three layers of protection:
+1. **Glitch-Free Safe Boot (`relay_actuator_init`)**: Called on the very first line of `app_main()` before the LP companion is loaded. Pre-latches `GPIO4 = 0` so the relay stays de-energized throughout startup.
+2. **Non-Chattering Post-Boot Self-Test (`relay_actuator_self_test`)**: Verifies that `gpio_get_level(GPIO_NUM_4) == 0` while commanded `LOW` (detecting any external short to `VDD`) without pulsing the relay coil `HIGH` during startup.
+3. **Cycle-by-Cycle Runtime Pad Readback (`relay_actuator_verify_readback`)**: Executed on every supervision loop before `bist_hd_checkpoint_reached()`. If an external short pulls `GPIO4` to `GND` while energized, `actual_level != expected_level` is caught immediately, the relay is forced to `LOW` (`relay_actuator_force_safe_state()`), and `bist_hd_checkpoint_reached()` is withheld so the LP companion resets the system via the LP WDT.
 
 ---
 
-## Building & Verifying Iteration 1
+## Part 5: Building & Verifying (Iteration 2)
 
 ```bash
 idf.py set-target esp32c5
@@ -190,6 +269,33 @@ idf.py flash monitor
 ```
 
 Expected serial output on ESP-SensairShuttle:
+- `Initialized fail-safe relay on GPIO4 (state=DE-ENERGIZED/LOW, readback=OK)`
 - `Post-boot BIST: PASS` (`CPU_REG: PASS`, `CPU_CSR: PASS`, `RAM_MARCH_X: PASS`, `RAM_ABRAHAM: PASS`, `FLASH_CRC: PASS`)
-- Periodic `[Loop N] Runtime BIST: PASS` (`CPU=OK CSR=OK MARCH_A=OK ABRAHAM=OK STACK=OK`)
+- `Post-boot I/O self-test: PASS (GPIO4 verified LOW / de-energized)`
+- `Fail-Safe Relay ENERGIZED (GPIO HIGH) - Normal Operation Permitted`
+- Periodic `[Loop N] Runtime BIST: PASS ... | Relay[GPIO4]=ENERGIZED (readback=1, relay_readback: PASS)`
 - `HP Audits (CPU/CSR/RAM): PASS [CPU=PASS, CSR=PASS, RAM=PASS]`
+
+---
+
+## Part 6: Hands-On Verification & Fault-Injection Exercises
+
+### Exercise 3: Actuator Digital I/O Readback Fault Test (IEC 60730 H.2.16.7)
+
+To verify that the system detects an external wiring short on the relay actuator pin (`GPIO4`) and transitions to a fail-closed safe state:
+
+1. Boot the ESP-SensairShuttle normally and confirm the serial monitor prints:
+   ```text
+   I (...) co2_safety: Fail-Safe Relay ENERGIZED (GPIO HIGH) - Normal Operation Permitted
+   I (...) co2_safety: [Loop 10] Runtime BIST: PASS ... | Relay[GPIO4]=ENERGIZED (readback=1, relay_readback: PASS)
+   ```
+2. Using a jumper wire on the 4-pin **External Pin Interface** (with a current-limiting resistor such as `100–330 Ohm` or momentary tap to `GND`), pull **Pin 2 (`GPIO4`)** to **Pin 4 (`GND`)** while `GPIO4` is energized (`HIGH`).
+3. **Expected Result**:
+   - `relay_actuator_verify_readback()` reads `gpio_get_level(GPIO_NUM_4) == 0` while `commanded_energized == 1`.
+   - The HP supervisor logs:
+     ```text
+     E (...) relay_io: Digital I/O readback FAULT on GPIO4: commanded=1 (ENERGIZED), actual=0!
+     E (...) co2_safety: Safety invariant violated (lp=1 hp=1 io=0)! De-energizing relay and withholding checkpoint.
+     W (...) relay_io: Relay forced to SAFE STATE (GPIO4 = LOW / de-energized)
+     ```
+   - Because the HP supervisor withholds `bist_hd_checkpoint_reached()`, the LP Safety Companion detects the missed checkpoint deadline within 3 loops (`~30 ms`), logs `ckpt miss` / `safe_state`, stops feeding the LP Watchdog Timer, and resets the SoC into its de-energized safe state.
