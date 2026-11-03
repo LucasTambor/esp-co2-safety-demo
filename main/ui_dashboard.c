@@ -1,0 +1,469 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "ui_dashboard.h"
+#include <stdio.h>
+#include <inttypes.h>
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "bsp/esp_sensairshuttle.h"
+#include "bsp/display.h"
+#include "led_indicator.h"
+#include "lvgl.h"
+#include "esp_lvgl_port.h"
+
+static const char *TAG = "ui_dash";
+
+/* Minimum interval between full LVGL widget text updates (ms) */
+#define UI_REFRESH_INTERVAL_MS  200U
+#define UI_LOCK_TIMEOUT_MS      5U
+
+/* Industrial dark-theme color palette */
+#define COL_BG_DARK        0x0D1117
+#define COL_CARD_BG        0x161B22
+#define COL_CARD_BORDER    0x30363D
+#define COL_TEXT_PRIMARY   0xF0F6FC
+#define COL_TEXT_MUTED     0x8B949E
+#define COL_OK_GREEN       0x1F883D
+#define COL_WARN_AMBER     0xD29922
+#define COL_ALARM_RED      0xCF222E
+#define COL_INIT_BLUE      0x1F6FEB
+
+static bool s_ui_ready = false;
+static int64_t s_last_ui_update_us = 0;
+static app_state_t s_last_led_state = (app_state_t)(-1);
+
+static led_indicator_handle_t s_leds[BSP_LED_NUM] = {NULL};
+static lv_display_t *s_disp = NULL;
+
+/* LVGL Widget Handles */
+static lv_obj_t *s_banner_panel = NULL;
+static lv_obj_t *s_lbl_banner_state = NULL;
+static lv_obj_t *s_lbl_banner_hb = NULL;
+
+static lv_obj_t *s_lbl_eco2_val = NULL;
+static lv_obj_t *s_lbl_eco2_setpoints = NULL;
+static lv_obj_t *s_lbl_env_vals = NULL;
+
+static lv_obj_t *s_relay_badge = NULL;
+static lv_obj_t *s_lbl_relay_state = NULL;
+static lv_obj_t *s_lbl_relay_rdbk = NULL;
+
+static lv_obj_t *s_mbx_panel = NULL;
+static lv_obj_t *s_lbl_mbx_line1 = NULL;
+static lv_obj_t *s_lbl_mbx_line2 = NULL;
+
+/* 6 LP BIST badges + 3 HP Audit badges */
+static lv_obj_t *s_lp_badges[6] = {NULL};
+static lv_obj_t *s_lp_labels[6] = {NULL};
+static lv_obj_t *s_hp_badges[3] = {NULL};
+static lv_obj_t *s_hp_labels[3] = {NULL};
+
+static lv_obj_t *create_card(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    lv_obj_t *card = lv_obj_create(parent);
+    lv_obj_set_pos(card, x, y);
+    lv_obj_set_size(card, w, h);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD_BG), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(COL_CARD_BORDER), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 6, 0);
+    lv_obj_set_style_pad_all(card, 4, 0);
+    lv_obj_set_scrollable(card, false);
+    return card;
+}
+
+static void create_badge(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
+                         const char *init_txt, lv_obj_t **out_box, lv_obj_t **out_lbl)
+{
+    lv_obj_t *box = lv_obj_create(parent);
+    lv_obj_set_pos(box, x, y);
+    lv_obj_set_size(box, w, h);
+    lv_obj_set_style_bg_color(box, lv_color_hex(COL_INIT_BLUE), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(box, 0, 0);
+    lv_obj_set_style_radius(box, 4, 0);
+    lv_obj_set_style_pad_all(box, 1, 0);
+    lv_obj_set_scrollable(box, false);
+
+    lv_obj_t *lbl = lv_label_create(box);
+    lv_label_set_text(lbl, init_txt);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_center(lbl);
+
+    *out_box = box;
+    *out_lbl = lbl;
+}
+
+static void set_badge_status(lv_obj_t *box, bool valid, bool pass)
+{
+    uint32_t col = COL_INIT_BLUE;
+    if (valid) {
+        col = pass ? COL_OK_GREEN : COL_ALARM_RED;
+    }
+    lv_obj_set_style_bg_color(box, lv_color_hex(col), 0);
+}
+
+static void build_dashboard_widgets(void)
+{
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG_DARK), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_set_scrollable(scr, false);
+
+    /* 1. Top Status Banner (y=0..30, 240x30) */
+    s_banner_panel = lv_obj_create(scr);
+    lv_obj_set_pos(s_banner_panel, 0, 0);
+    lv_obj_set_size(s_banner_panel, BSP_LCD_H_RES, 30);
+    lv_obj_set_style_bg_color(s_banner_panel, lv_color_hex(COL_INIT_BLUE), 0);
+    lv_obj_set_style_bg_opa(s_banner_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_banner_panel, 0, 0);
+    lv_obj_set_style_radius(s_banner_panel, 0, 0);
+    lv_obj_set_style_pad_all(s_banner_panel, 4, 0);
+    lv_obj_set_scrollable(s_banner_panel, false);
+
+    s_lbl_banner_state = lv_label_create(s_banner_panel);
+    lv_label_set_text(s_lbl_banner_state, "IEC 60730: INIT");
+    lv_obj_set_style_text_color(s_lbl_banner_state, lv_color_hex(COL_TEXT_PRIMARY), 0);
+    lv_obj_align(s_lbl_banner_state, LV_ALIGN_LEFT_MID, 2, 0);
+
+    s_lbl_banner_hb = lv_label_create(s_banner_panel);
+    lv_label_set_text(s_lbl_banner_hb, "[LP:--]");
+    lv_obj_set_style_text_color(s_lbl_banner_hb, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_banner_hb, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_banner_hb, LV_ALIGN_RIGHT_MID, -2, 0);
+
+    /* 2. Process & eCO2 Telemetry Card (y=33..115, 232x82) */
+    lv_obj_t *co2_card = create_card(scr, 4, 33, 232, 82);
+
+    s_lbl_eco2_val = lv_label_create(co2_card);
+    lv_label_set_text(s_lbl_eco2_val, "400 ppm");
+    lv_obj_set_style_text_color(s_lbl_eco2_val, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_28
+    lv_obj_set_style_text_font(s_lbl_eco2_val, &lv_font_montserrat_28, 0);
+#endif
+    lv_obj_align(s_lbl_eco2_val, LV_ALIGN_TOP_LEFT, 2, 0);
+
+    s_lbl_eco2_setpoints = lv_label_create(co2_card);
+    lv_label_set_text(s_lbl_eco2_setpoints, "W:800 A:1000 R:850");
+    lv_obj_set_style_text_color(s_lbl_eco2_setpoints, lv_color_hex(COL_TEXT_MUTED), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_eco2_setpoints, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_eco2_setpoints, LV_ALIGN_TOP_LEFT, 2, 34);
+
+    s_lbl_env_vals = lv_label_create(co2_card);
+    lv_label_set_text(s_lbl_env_vals, "T:--.-C RH:--% Gas:--k IAQ:--");
+    lv_obj_set_style_text_color(s_lbl_env_vals, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_env_vals, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_env_vals, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+
+    /* 3. Fail-Safe Relay & Digital I/O Readback Card (y=118..154, 232x36) */
+    lv_obj_t *relay_card = create_card(scr, 4, 118, 232, 36);
+
+    s_relay_badge = lv_obj_create(relay_card);
+    lv_obj_set_pos(s_relay_badge, 0, 0);
+    lv_obj_set_size(s_relay_badge, 128, 26);
+    lv_obj_set_style_bg_color(s_relay_badge, lv_color_hex(COL_ALARM_RED), 0);
+    lv_obj_set_style_bg_opa(s_relay_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_relay_badge, 0, 0);
+    lv_obj_set_style_radius(s_relay_badge, 4, 0);
+    lv_obj_set_style_pad_all(s_relay_badge, 2, 0);
+    lv_obj_set_scrollable(s_relay_badge, false);
+
+    s_lbl_relay_state = lv_label_create(s_relay_badge);
+    lv_label_set_text(s_lbl_relay_state, "RELAY: OPEN (0)");
+    lv_obj_set_style_text_color(s_lbl_relay_state, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_relay_state, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_center(s_lbl_relay_state);
+
+    s_lbl_relay_rdbk = lv_label_create(relay_card);
+    lv_label_set_text(s_lbl_relay_rdbk, "IO4 RDBK: OK\nSENS: OK");
+    lv_obj_set_style_text_color(s_lbl_relay_rdbk, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_relay_rdbk, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_relay_rdbk, LV_ALIGN_RIGHT_MID, -2, 0);
+
+    /* 4. LP <-> HP Mailbox Communication Bar (y=157..197, 232x40) */
+    s_mbx_panel = create_card(scr, 4, 157, 232, 40);
+
+    s_lbl_mbx_line1 = lv_label_create(s_mbx_panel);
+    lv_label_set_text(s_lbl_mbx_line1, "LP<->HP MBX: HANDSHAKE");
+    lv_obj_set_style_text_color(s_lbl_mbx_line1, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_mbx_line1, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_mbx_line1, LV_ALIGN_TOP_LEFT, 2, 0);
+
+    s_lbl_mbx_line2 = lv_label_create(s_mbx_panel);
+    lv_label_set_text(s_lbl_mbx_line2, "RX:0 CKPT:0 Mask:00000000h");
+    lv_obj_set_style_text_color(s_lbl_mbx_line2, lv_color_hex(COL_TEXT_MUTED), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_mbx_line2, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_mbx_line2, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+
+    /* 5. Granular LP-Core BIST & HP Host Audit Matrix (y=200..280, 232x80) */
+    lv_obj_t *bist_card = create_card(scr, 4, 200, 232, 80);
+
+    static const char *const lp_names[6] = {
+        "LP:REG", "LP:CSR", "LP:MAR", "LP:ABR", "LP:STK", "LP:CRC"
+    };
+    for (int i = 0; i < 6; i++) {
+        int col = i % 3;
+        int row = i / 3;
+        create_badge(bist_card,
+                     col * 75, row * 23, 72, 20,
+                     lp_names[i], &s_lp_badges[i], &s_lp_labels[i]);
+    }
+
+    static const char *const hp_names[3] = {
+        "HP:CPU --", "HP:CSR --", "HP:RAM --"
+    };
+    for (int i = 0; i < 3; i++) {
+        create_badge(bist_card,
+                     i * 75, 48, 72, 22,
+                     hp_names[i], &s_hp_badges[i], &s_hp_labels[i]);
+    }
+}
+
+static void update_rgb_led(app_state_t state)
+{
+    if (s_leds[0] == NULL || state == s_last_led_state) {
+        return;
+    }
+
+    /* Stop previous effects before starting the new state pattern */
+    for (int eff = 0; eff < BSP_LED_MAX; eff++) {
+        (void)led_indicator_stop(s_leds[0], eff);
+    }
+
+    switch (state) {
+    case APP_STATE_NORMAL:
+        /* Green slow breathe */
+        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x00, 0x40, 0x00));
+        (void)led_indicator_start(s_leds[0], BSP_LED_BREATHE_SLOW);
+        break;
+    case APP_STATE_WARNING:
+        /* Amber slow blink */
+        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x60, 0x30, 0x00));
+        (void)led_indicator_start(s_leds[0], BSP_LED_BLINK_SLOW);
+        break;
+    case APP_STATE_CO2_ALARM:
+    case APP_STATE_PERIPH_FAULT:
+        /* Red fast blink */
+        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x80, 0x00, 0x00));
+        (void)led_indicator_start(s_leds[0], BSP_LED_BLINK_FAST);
+        break;
+    case APP_STATE_INIT:
+    default:
+        /* Blue solid during startup self-test */
+        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x00, 0x20, 0x60));
+        (void)led_indicator_start(s_leds[0], BSP_LED_ON);
+        break;
+    }
+
+    s_last_led_state = state;
+}
+
+esp_err_t ui_dashboard_init(void)
+{
+    if (s_ui_ready) {
+        return ESP_OK;
+    }
+
+    /* 1. Initialize Addressable WS2812 RGB LED on GPIO27 */
+    int led_cnt = 0;
+    if (bsp_led_indicator_create(s_leds, &led_cnt, BSP_LED_NUM) == ESP_OK && led_cnt > 0) {
+        update_rgb_led(APP_STATE_INIT);
+        ESP_LOGI(TAG, "WS2812 RGB status indicator initialized on GPIO%d", (int)BSP_LED_RGB_IO);
+    } else {
+        ESP_LOGW(TAG, "Failed to initialize WS2812 RGB LED indicator");
+    }
+
+    /* 2. Initialize 1.83" 240x284 ST7789P3 SPI LCD via BSP without CST816S touch I2C init
+     *    so the shared I2C0 bus remains cleanly owned by the ShuttleBoard-BME690 driver.
+     *    Allocate LVGL draw buffers in PSRAM (buff_spiram = true) so SPI LCD DMA stays
+     *    outside the internal SRAM span marched by BIST_HD_AUDIT_RAM ([ISS-004]). */
+    const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
+
+    esp_lcd_panel_handle_t panel_handle = NULL;
+    esp_lcd_panel_io_handle_t io_handle = NULL;
+    const bsp_display_config_t bsp_disp_cfg = {
+        .max_transfer_sz = (BSP_LCD_H_RES * 40) * sizeof(uint16_t),
+    };
+    ESP_ERROR_CHECK(bsp_display_new(&bsp_disp_cfg, &panel_handle, &io_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
+
+    const lvgl_port_display_cfg_t disp_cfg = {
+        .io_handle = io_handle,
+        .panel_handle = panel_handle,
+        .buffer_size = BSP_LCD_H_RES * 40,
+        .double_buffer = false,
+        .hres = BSP_LCD_H_RES,
+        .vres = BSP_LCD_V_RES,
+        .monochrome = false,
+        .rotation = {
+            .swap_xy = false,
+            .mirror_x = false,
+            .mirror_y = false,
+        },
+        .flags = {
+            .buff_dma = false,
+            .buff_spiram = true,
+#if LVGL_VERSION_MAJOR >= 9
+            .swap_bytes = (BSP_LCD_BIGENDIAN ? true : false),
+#endif
+            .sw_rotate = false,
+        },
+    };
+
+    s_disp = lvgl_port_add_disp(&disp_cfg);
+    if (s_disp == NULL) {
+        ESP_LOGE(TAG, "Failed to register LVGL display");
+        return ESP_FAIL;
+    }
+
+    if (bsp_display_lock(100)) {
+        build_dashboard_widgets();
+        bsp_display_unlock();
+    }
+
+    s_ui_ready = true;
+    ESP_LOGI(TAG, "1.83\" ST7789P3 LCD dashboard initialized (%dx%d)", BSP_LCD_H_RES, BSP_LCD_V_RES);
+    return ESP_OK;
+}
+
+void ui_dashboard_update(const app_telemetry_t *tel)
+{
+    if (!s_ui_ready || tel == NULL) {
+        return;
+    }
+
+    update_rgb_led(tel->state);
+
+    int64_t now_us = esp_timer_get_time();
+    bool state_urgent = (tel->state == APP_STATE_PERIPH_FAULT || tel->sensor.sample_updated);
+    if (!state_urgent && ((now_us - s_last_ui_update_us) < ((int64_t)UI_REFRESH_INTERVAL_MS * 1000LL))) {
+        return;
+    }
+
+    if (!bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
+        return;
+    }
+    s_last_ui_update_us = now_us;
+
+    /* 1. Top Banner */
+    uint32_t banner_col = COL_OK_GREEN;
+    const char *banner_txt = "NORMAL - SAFE";
+    switch (tel->state) {
+    case APP_STATE_NORMAL:
+        banner_col = COL_OK_GREEN;
+        banner_txt = "NORMAL - SAFE";
+        break;
+    case APP_STATE_WARNING:
+        banner_col = COL_WARN_AMBER;
+        banner_txt = "CO2 WARNING";
+        break;
+    case APP_STATE_CO2_ALARM:
+        banner_col = COL_ALARM_RED;
+        banner_txt = tel->alarm_manual_latch_waiting ? "ALARM (PRESS BTN)" : "CO2 ALARM - TRIP";
+        break;
+    case APP_STATE_PERIPH_FAULT:
+        banner_col = COL_ALARM_RED;
+        banner_txt = tel->fault_injection_active ? "FAULT: HANG INJ" : "PERIPHERAL FAULT";
+        break;
+    case APP_STATE_INIT:
+    default:
+        banner_col = COL_INIT_BLUE;
+        banner_txt = "BOOT BIST INIT";
+        break;
+    }
+    lv_obj_set_style_bg_color(s_banner_panel, lv_color_hex(banner_col), 0);
+    lv_label_set_text(s_lbl_banner_state, banner_txt);
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%cLP:%" PRIu32,
+             (tel->lp_rx_count & 1U) ? '*' : ' ',
+             tel->lp_rx_count % 10000U);
+    lv_label_set_text(s_lbl_banner_hb, buf);
+
+    /* 2. Process & eCO2 Card */
+    snprintf(buf, sizeof(buf), "%" PRIu16 " ppm", tel->sensor.eco2_ppm);
+    lv_label_set_text(s_lbl_eco2_val, buf);
+
+    snprintf(buf, sizeof(buf), "W:%" PRIu16 "  A:%" PRIu16 "  Rec<=%" PRIu16 " ppm",
+             tel->warning_threshold_ppm, tel->alarm_threshold_ppm, tel->recovery_threshold_ppm);
+    lv_label_set_text(s_lbl_eco2_setpoints, buf);
+
+    snprintf(buf, sizeof(buf), "T:%.1fC RH:%.0f%% G:%.0fk IAQ:%" PRIu16,
+             tel->sensor.temperature_c,
+             tel->sensor.humidity_rh,
+             tel->sensor.gas_resistance_ohm / 1000.0f,
+             tel->sensor.iaq_index);
+    lv_label_set_text(s_lbl_env_vals, buf);
+
+    /* 3. Relay & I/O Plausibility Card */
+    bool relay_closed = tel->relay.commanded_energized && (tel->relay.actual_pin_level == 1);
+    lv_obj_set_style_bg_color(s_relay_badge,
+                              lv_color_hex(relay_closed ? COL_OK_GREEN : COL_ALARM_RED), 0);
+    snprintf(buf, sizeof(buf), "RELAY: %s (%d)",
+             tel->relay.commanded_energized ? "CLOSED" : "OPEN",
+             tel->relay.actual_pin_level);
+    lv_label_set_text(s_lbl_relay_state, buf);
+
+    snprintf(buf, sizeof(buf), "IO4 RDBK: %s\nSENS: %s",
+             tel->relay.readback_ok ? "OK" : "ERR",
+             tel->sensor.plausible ? "OK" : "ERR");
+    lv_label_set_text(s_lbl_relay_rdbk, buf);
+
+    /* 4. LP <-> HP Mailbox Communication Bar */
+    snprintf(buf, sizeof(buf), "MBX:%s | QA/IRQ:%s",
+             lp_link_state_to_str(tel->lp_link_state),
+             tel->hp_audit.qa_and_irq_ok ? "OK" : "WAIT");
+    lv_label_set_text(s_lbl_mbx_line1, buf);
+
+    snprintf(buf, sizeof(buf), "RX:%" PRIu32 " CKPT:%" PRIu32 " M:%08" PRIx32 "h",
+             tel->lp_rx_count, tel->ckpt_tx_count, tel->lp_bist.runtime_raw_mask);
+    lv_label_set_text(s_lbl_mbx_line2, buf);
+
+    /* 5. Granular LP BIST & HP Catalog Audit Matrix */
+    bool lp_valid = (tel->lp_rx_count > 0);
+    set_badge_status(s_lp_badges[0], lp_valid, tel->lp_bist.rt_cpu_reg);
+    set_badge_status(s_lp_badges[1], lp_valid, tel->lp_bist.rt_cpu_csr);
+    set_badge_status(s_lp_badges[2], lp_valid, tel->lp_bist.rt_ram_march_a);
+    set_badge_status(s_lp_badges[3], lp_valid, tel->lp_bist.rt_ram_abraham);
+    set_badge_status(s_lp_badges[4], lp_valid, tel->lp_bist.rt_stack_canary);
+    set_badge_status(s_lp_badges[5], tel->lp_bist.postboot_received, tel->lp_bist.pb_flash_crc);
+
+    set_badge_status(s_hp_badges[0], tel->hp_audit.cpu_valid, tel->hp_audit.cpu_pass);
+    snprintf(buf, sizeof(buf), "HP:CPU %" PRIu32 "m", tel->hp_audit.cpu_duration_ms);
+    lv_label_set_text(s_hp_labels[0], buf);
+
+    set_badge_status(s_hp_badges[1], tel->hp_audit.csr_valid, tel->hp_audit.csr_pass);
+    snprintf(buf, sizeof(buf), "HP:CSR %" PRIu32 "m", tel->hp_audit.csr_duration_ms);
+    lv_label_set_text(s_hp_labels[1], buf);
+
+    set_badge_status(s_hp_badges[2], tel->hp_audit.ram_valid, tel->hp_audit.ram_pass);
+    snprintf(buf, sizeof(buf), "HP:RAM %" PRIu32 "m", tel->hp_audit.ram_duration_ms);
+    lv_label_set_text(s_hp_labels[2], buf);
+
+    bsp_display_unlock();
+}

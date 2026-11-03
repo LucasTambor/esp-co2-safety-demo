@@ -13,6 +13,8 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
    - Executes the product control loop (ShuttleBoard-BME690 sensing, eCO2 hysteresis comparator, and `GPIO4` fail-safe relay actuation).
    - Evaluates application-level peripheral plausibility (`co2_sensor_service()` and `relay_actuator_verify_readback()`) and calls `bist_hd_checkpoint_reached()` **only** when peripheral checks pass.
    - Reads `LP_STATUS` and HP audit slots purely as **read-only telemetry** for serial logging and HMI display (it never duplicates or overrides the LP companion's BIST judgment).
+4. **HP-Core Industrial HMI (`ui_dashboard` in `main/ui_dashboard.c`) — Non-Interfering Observer**:
+   - Renders `app_telemetry_t` on the 1.83" ST7789P3 SPI LCD (`240x284`) and WS2812 RGB LED (`GPIO27`) using PSRAM-allocated LVGL draw buffers (`buff_spiram = true`) so SPI DMA never interferes with live HP internal SRAM March-A (`BIST_HD_AUDIT_RAM`).
 
 ---
 
@@ -28,6 +30,7 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
 | **HAZ-6** | Relay actuator GPIO pin stuck HIGH (shorted to `VDD`), stuck LOW (shorted to `GND`), or output latch mismatch, preventing safe cutoff | External wiring short, ESD pad damage, GPIO peripheral register corruption, LP UART pin mux conflict | **H.2.16.7** (Digital I/O plausibility & readback check) | Configure `GPIO4` (`CONFIG_CO2_RELAY_GPIO`) as `GPIO_MODE_INPUT_OUTPUT` with internal pull-down; wire relay in fail-safe **De-Energize to Trip** polarity; verify `gpio_get_level()` matches commanded state at startup and on every runtime cycle prior to calling `bist_hd_checkpoint_reached()`. |
 | **HAZ-7** | Detached, unpowered, unheated, out-of-range, or frozen environmental/CO2 sensor causing silent under-reporting of hazardous CO2 levels | Disconnected ShuttleBoard-BME690 daughterboard, I2C bus fault (`SDA`/`SCL`), MOX heater failure, ADC/register freeze | **H.2.16.7 / H.2.18** (Input/Sensor plausibility & communication monitoring) | Verify BME690 I2C ACK and `chip_id == 0x61`, verify MOX heater stability (`BME69X_GASM_VALID_MSK | BME69X_HEAT_STAB_MSK`), enforce physical bounds (`T`, `RH`, `P`, `Gas`), detect frozen consecutive samples (`CONFIG_CO2_STUCK_SAMPLE_LIMIT`), and force relay de-energization + withhold checkpoints on any plausibility fault. |
 | **HAZ-8** | Relay contact chatter / rapid oscillation when ambient CO2 hovers near the alarm threshold | Sensor noise or turbulent airflow around the trip setpoint | **H.2.18** (Deterministic state transition & hysteresis control) | Enforce a deadband hysteresis (`CONFIG_CO2_HYSTERESIS_PPM = 150 ppm`) below `CONFIG_CO2_ALARM_THRESHOLD_PPM` (`1000 ppm`) and optional manual operator acknowledgement (`CONFIG_CO2_RELAY_MANUAL_LATCH`) before re-energizing the relay. |
+| **HAZ-9** | QM HMI / LCD DMA activity corrupting internal SRAM during `BIST_HD_AUDIT_RAM` or blocking the control loop | SPI LCD DMA writing into internal DRAM while CPU interrupts are masked during March-A, or LVGL mutex contention | **H.2.19.6 / FFI** (Freedom From Interference) | Allocate LVGL draw buffers in external 8 MB PSRAM (`buff_spiram = true`) outside `_bist_hp_ram_start`..`_bist_hp_ram_end`, and use non-blocking `5 ms` lock timeouts (`bsp_display_lock(5)`) in `ui_dashboard_update()`. |
 
 ---
 
@@ -54,13 +57,13 @@ stateDiagram-v2
     APP_STATE_PERIPH_FAULT --> [*] : LP Companion Detects Missed Checkpoint Deadline -> LP WDT Hardware Reset (~425 ms max)
 ```
 
-| State | Relay Coil (`GPIO4`) | Alive Checkpoints (`bist_hd_checkpoint_reached`) | Entry Condition | Exit Condition |
-| :--- | :---: | :---: | :--- | :--- |
-| **`APP_STATE_INIT`** | `LOW (0)` (De-energized / Safe) | Sent during 10-loop startup warmup | Cold boot or WDT reset | Peripheral self-tests & warmup pass -> `APP_STATE_NORMAL`; peripheral init fails -> `APP_STATE_PERIPH_FAULT` |
-| **`APP_STATE_NORMAL`** | `HIGH (1)` (Energized / Closed) | Active every loop | Peripherals plausible and `eCO2 < 800 ppm` | `eCO2 >= 800 ppm` -> `WARNING`; `eCO2 >= 1000 ppm` -> `CO2_ALARM`; peripheral fault -> `PERIPH_FAULT` |
-| **`APP_STATE_WARNING`** | `HIGH (1)` (Energized / Closed) | Active every loop | Peripherals plausible and `800 <= eCO2 < 1000 ppm` | `eCO2 < 800 ppm` -> `NORMAL`; `eCO2 >= 1000 ppm` -> `CO2_ALARM`; peripheral fault -> `PERIPH_FAULT` |
-| **`APP_STATE_CO2_ALARM`** | `LOW (0)` (De-energized / Safe) | Active every loop (MCU & peripherals are healthy; process is tripped) | `eCO2 >= 1000 ppm` (`CONFIG_CO2_ALARM_THRESHOLD_PPM`) | `eCO2 <= 850 ppm` (`Alarm - Hysteresis`) [plus short button press if `CONFIG_CO2_RELAY_MANUAL_LATCH=y`] -> `NORMAL` |
-| **`APP_STATE_PERIPH_FAULT`** | `LOW (0)` (De-energized / Safe) | **Withheld (`LP_LINK_CKPT_WITHHELD`)** | Any `APP_FAULT_*` bit set (`RELAY_READBACK`, `SENSOR_PLAUS`, `INJECTED_HANG`) | Terminal state: LP Safety Companion detects missed checkpoint deadline and triggers hardware LP WDT chip reset |
+| State | Relay Coil (`GPIO4`) | RGB LED (`GPIO27`) | LCD Top Banner | Alive Checkpoints (`bist_hd_checkpoint_reached`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`APP_STATE_INIT`** | `LOW (0)` (OPEN / Safe) | Solid Blue | `BOOT BIST INIT` (Blue) | Sent during 10-loop startup warmup |
+| **`APP_STATE_NORMAL`** | `HIGH (1)` (CLOSED / Normal) | Slow Breathe Green | `NORMAL - SAFE` (Green) | Active every loop |
+| **`APP_STATE_WARNING`** | `HIGH (1)` (CLOSED / Normal) | Slow Blink Amber | `CO2 WARNING` (Amber) | Active every loop |
+| **`APP_STATE_CO2_ALARM`** | `LOW (0)` (OPEN / Safe) | Fast Blink Red | `CO2 ALARM - TRIP` (Red) | Active every loop (MCU & peripherals healthy; process tripped) |
+| **`APP_STATE_PERIPH_FAULT`** | `LOW (0)` (OPEN / Safe) | Fast Blink Red | `PERIPHERAL FAULT` / `FAULT: HANG INJ` (Red) | **Withheld (`LP_LINK_CKPT_WITHHELD`)** -> LP WDT resets SoC |
 
 ---
 
@@ -73,30 +76,22 @@ stateDiagram-v2
 | **Q&A Challenge Window** | `CONFIG_ESP_BIST_HD_CHALLENGE_WINDOW_US` | `10,000 us` (`10 ms`) | Maximum round-trip window for the HP agent to compute `bist_hd_challenge_answer()`. |
 | **Q&A IRQ Latency Budget** | `CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US` | `5,000 us` (`5 ms`) | Detects interrupt storms or priority inversions on the HP core before full starvation occurs. |
 | **HP Diagnostic Audit Timeout** | `CONFIG_ESP_BIST_HD_DIAG_TIMEOUT_US` | `1,000,000 us` (`1000 ms`) | Accommodates full live HP DRAM March-A (`~10–20 ms`) while LP companion feeds LP WDT during the wait. |
-| **Alive Checkpoint Deadline** | `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS` | `15 loops` (`~375 ms`) | Accommodates post-boot HP peripheral init (`~80 ms` BME690 + LCD init) after `BIST_HD_BIT_POSTBOOT` while bounding worst-case HP main-loop hang detection + LP WDT reset to `~375 ms + 50 ms = ~425 ms` (well inside the `< 1000 ms` gas/HVAC actuator FTTI). |
+| **Alive Checkpoint Deadline** | `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS` | `15 loops` (`~375 ms`) | Accommodates post-boot HP peripheral init (`~80 ms` BME690) after `BIST_HD_BIT_POSTBOOT` while bounding worst-case HP main-loop hang detection + LP WDT reset to `~375 ms + 50 ms = ~425 ms` (well inside the `< 1000 ms` gas/HVAC actuator FTTI). |
 
 ---
 
-## 5. Safety Requirements Specification (Iterations 1–4)
+## 5. Safety Requirements Specification (Complete: Iterations 1–5)
 
 ### SR-1: CPU & CSR Register Integrity (IEC 60730 H.2.16.5)
 - **Description**: Both the LP RISC-V safety companion and the HP RISC-V application processor shall verify the integrity of general-purpose CPU registers (`x1`–`x31`) and Control and Status Registers (CSRs) against stuck-at and coupling faults.
-- **Implementation**:
-  - **LP Core**: Executes `bist_cpu_regs_test()` (`BIST_HD_BIT_CPU_REG`) and `bist_cpu_csr_regs_test()` (`BIST_HD_BIT_CPU_CSR`) during `bist_hd_companion_init()` (post-boot) and every `bist_hd_companion_loop()` iteration (runtime).
-  - **HP Core**: HDA executes non-destructive CPU and CSR catalog audits (`BIST_HD_AUDIT_CPU`, `BIST_HD_AUDIT_CSR`) upon receiving `BIST_HD_MSG_DIAG_REQ` from the LP companion.
+- **Implementation**: LP companion runs `bist_cpu_regs_test()` and `bist_cpu_csr_regs_test()` at post-boot and runtime; HDA executes `BIST_HD_AUDIT_CPU` and `BIST_HD_AUDIT_CSR` on `DIAG_REQ`.
 - **Fault Reaction**: Owned by the LP Safety Companion (`bist_hd_safe_state()` -> LP WDT hardware reset).
 
 ### SR-2: Non-Volatile Program & Constant Integrity (IEC 60730 H.2.19.3.1)
-- **Description**: Invariant code (`.flash.text`) and read-only data (`.flash.rodata`) of the LP safety companion shall be verified prior to entering normal supervision.
-- **Implementation**: Build-time `bist_add_crc_postbuild` injects IEEE 802.3 CRC-32 checksums into `.bist_crc_placeholder`; verified at post-boot by `bist_flash_test()` (`BIST_HD_BIT_FLASH`).
-- **Fault Reaction**: Owned by the LP Safety Companion (`bist_hd_safe_state()` before LP WDT arming; HP controller stays in `APP_STATE_INIT` with `GPIO4 = LOW`).
+- **Description**: Invariant code (`.flash.text`) and read-only data (`.flash.rodata`) of the LP safety companion shall be verified prior to entering normal supervision via IEEE 802.3 CRC-32 (`bist_add_crc_postbuild` + `bist_flash_test()`, `BIST_HD_BIT_FLASH`).
 
 ### SR-3: Volatile Memory (SRAM) Integrity (IEC 60730 H.2.19.6)
-- **Description**: Static RAM used by the LP safety companion and HP host processor shall be tested for stuck-at, transition, and coupling faults both at startup and periodically during runtime without corrupting live application state.
-- **Implementation**:
-  - **LP Core**: Full `March X` + `Abraham` at post-boot; windowed 64-word `March A` + `Abraham` at runtime.
-  - **HP Core**: HDA executes live HP DRAM `March A` (`BIST_HD_AUDIT_RAM`) across `_bist_hp_ram_start`..`_bist_hp_ram_end` using `.dram0.safe_ram` backup.
-- **Fault Reaction**: Owned by the LP Safety Companion (`bist_hd_safe_state()` -> LP WDT hardware reset).
+- **Description**: Static RAM used by the LP safety companion and HP host processor shall be tested for stuck-at, transition, and coupling faults both at startup (`March X` + `Abraham`) and periodically during runtime (`March A` + `Abraham` on LP SRAM; live HP DRAM `March A` via `BIST_HD_AUDIT_RAM`).
 
 ### SR-4: Stack Overflow Detection (IEC 60730 H.2.19.6 / H.2.18)
 - **Description**: The LP safety companion stack shall be monitored continuously for overflow or underflow via sentinel words (`bist_cpu_stack_overflow_init` / `bist_cpu_stack_overflow_check`, `BIST_HD_BIT_STACK`).
@@ -111,23 +106,26 @@ stateDiagram-v2
 - **Description**: The ShuttleBoard-BME690 environmental and gas sensor (`SDA=GPIO2`, `SCL=GPIO3`, `BM_CS=GPIO10` HIGH, `BM_SDO=GPIO9` LOW) shall undergo continuous non-blocking communication, chip-ID (`0x61`), heater stability (`BME69X_GASM_VALID_MSK | BME69X_HEAT_STAB_MSK`), physical range, and frozen-sample plausibility checks (`co2_sensor_service()`).
 
 ### SR-8: Supervised Application Control, Telemetry & Fault-Injection Verification (IEC 60730 H.2.18)
-- **Description**: The supervised application controller (`main/app_controller.c`) shall execute eCO2 hysteresis control, gate `bist_hd_checkpoint_reached()` on peripheral plausibility, collect read-only LP/HP BIST telemetry for the HMI, and provide a user button mechanism (`GPIO28`) to test fail-closed checkpoint starvation on target hardware.
+- **Description**: The supervised application controller (`main/app_controller.c`) shall execute eCO2 hysteresis control, gate `bist_hd_checkpoint_reached()` on peripheral plausibility, collect read-only LP/HP BIST telemetry (`app_telemetry_t`), and provide a user button mechanism (`GPIO28`) to test fail-closed checkpoint starvation on target hardware.
+
+### SR-9: Non-Interfering Industrial HMI & Visual Diagnostic Telemetry (IEC 60730 FFI)
+- **Description**: The local HMI (`main/ui_dashboard.c`) on the ESP-SensairShuttle 1.83" ST7789P3 LCD (`240x284`) and WS2812 RGB LED (`GPIO27`) shall display real-time process values, relay contact and pad readback status, LP<->HP mailbox frame counters, and individual per-test LP/HP BIST status without interfering with `BIST_HD_AUDIT_RAM` or delaying `bist_hd_checkpoint_reached()`.
 - **Implementation**:
-  - **Hysteresis Trip & Recovery**: Trips into `APP_STATE_CO2_ALARM` (`GPIO4 = LOW`) when `eCO2 >= CONFIG_CO2_ALARM_THRESHOLD_PPM` (`1000 ppm`); recovers into `APP_STATE_NORMAL` (`GPIO4 = HIGH`) only when `eCO2 <= (CONFIG_CO2_ALARM_THRESHOLD_PPM - CONFIG_CO2_HYSTERESIS_PPM)` (`850 ppm`).
-  - **Read-Only Telemetry Snapshot (`app_telemetry_t`)**: Captures LP mailbox RX/TX counts, raw post-boot/runtime hex bitmasks, individual LP BIST flags, and HDA audit pass/duration metrics (`bist_hd_agent_audit_get()`) for HMI rendering without duplicating companion safety judgment.
-  - **Button Fault Injection (`poll_user_button` / `app_controller_inject_hang_fault`)**: Holding the Boot button (`GPIO28`) for `>= 2.5 s` sets `APP_FAULT_INJECTED_HANG`, forces `GPIO4 = LOW`, and stops calling `bist_hd_checkpoint_reached()`, verifying on-target that the LP Safety Companion detects checkpoint starvation and resets the chip via the LP WDT.
+  - LVGL framebuffers are allocated in 8 MB PSRAM (`buff_spiram = true`, `CONFIG_SPIRAM=y`), keeping LCD SPI buffers outside internal SRAM (`_bist_hp_ram_start`..`_bist_hp_ram_end`).
+  - `ui_dashboard_update()` uses a bounded `5 ms` LVGL mutex lock (`bsp_display_lock(5)`) and `200 ms` refresh throttling.
 
 ---
 
-## 6. Traceability Summary (Iterations 1–4)
+## 6. Complete Traceability Matrix (Iterations 1–5)
 
 | Requirement ID | IEC 60730 Clause | Kconfig Symbol(s) | Source File(s) & Function(s) | Verification Method |
 | :--- | :--- | :--- | :--- | :--- |
-| **SR-1** | H.2.16.5 | `CONFIG_ESP_BIST_CPU_REG_TEST`, `CONFIG_ESP_BIST_CPU_CSR_REG_TEST`, `CONFIG_ESP_BIST_HD_AUDIT_CPU`, `CONFIG_ESP_BIST_HD_AUDIT_CSR` | `main/ulp/main.c`, `main/app_controller.c` (`record_postboot_telemetry`, `record_runtime_telemetry`, `record_hp_audit_telemetry`) | Verify `LP_BIST=PASS` and `HP_Audit=PASS [CPU=0ms CSR=0ms ...]` in serial monitor. |
-| **SR-2** | H.2.19.3.1 | `CONFIG_ESP_BIST_MEMORY_FLASH_TEST` | `main/ulp/CMakeLists.txt` (`bist_add_crc_postbuild`), `main/app_controller.c` (`record_postboot_telemetry`) | Verify `FLASH_CRC : PASS` at post-boot. |
-| **SR-3** | H.2.19.6 | `CONFIG_ESP_BIST_MEMORY_RAM_TEST`, `CONFIG_ESP_BIST_RAM_PARTITION_SIZE=64`, `CONFIG_ESP_BIST_HD_AUDIT_RAM` | `main/ulp/main.c`, `main/app_controller.c` (`record_postboot_telemetry`, `record_runtime_telemetry`, `record_hp_audit_telemetry`) | Verify `RAM_MARCH_X: PASS`, `RAM_ABRAHAM: PASS`, and `HP_Audit=PASS [... RAM=10ms]`. |
-| **SR-4** | H.2.19.6 / H.2.18 | `CONFIG_ESP_BIST_STACK_TEST` | `main/ulp/main.c`, `main/app_controller.c` (`record_runtime_telemetry`) | Verify `rt_stack_canary` (`BIST_HD_BIT_STACK`) passes every loop. |
-| **SR-5** | H.2.18.10.4 | `CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000`, `CONFIG_ESP_BIST_HD_AUDIT_QA`, `CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT`, `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=15` | `main/ulp/main.c` (`bist_hd_safe_state`), `main/app_controller.c` (`app_controller_step`, `emit_checkpoint`) | Verify `MBX=ACTIVE (RX=N CKPT=N)` increments continuously; verify Exercise 2 button long-press triggers LP WDT reset. |
-| **SR-6** | H.2.16.7 | `CONFIG_CO2_RELAY_GPIO=4` | `main/relay_actuator.c`, `main/app_controller.c` | Verify `Relay[GPIO4]=CLOSED/ENERGIZED (rdbk=1:OK)` in normal state and fault lockout when `GPIO4` is shorted to `GND` (Exercise 3). |
-| **SR-7** | H.2.16.7 / H.2.18 | `CONFIG_CO2_I2C_SDA_GPIO=2`, `CONFIG_CO2_I2C_SCL_GPIO=3`, `CONFIG_CO2_SAMPLE_PERIOD_MS=1000`, `CONFIG_CO2_STUCK_SAMPLE_LIMIT=15` | `main/co2_sensor.c` (`co2_sensor_init`, `co2_sensor_service`, `validate_sample_plausibility`) | Verify `[BME690 #N] ... plaus=PASS (fault=0x00)` logs every `1 s`. |
-| **SR-8** | H.2.18 | `CONFIG_CO2_WARNING_THRESHOLD_PPM=800`, `CONFIG_CO2_ALARM_THRESHOLD_PPM=1000`, `CONFIG_CO2_HYSTERESIS_PPM=150`, `CONFIG_CO2_BUTTON_GPIO=28` | `main/app_controller.c` (`evaluate_co2_control_logic`, `poll_user_button`, `app_controller_inject_hang_fault`) | Execute Exercise 1 (breathe on sensor -> `CO2_ALARM` at `>= 1000 ppm`, relay opens, recovers `<= 850 ppm`) and Exercise 2 (hold `GPIO28` 2.5s -> LP WDT reset). |
+| **SR-1** | H.2.16.5 | `CONFIG_ESP_BIST_CPU_REG_TEST`, `CONFIG_ESP_BIST_CPU_CSR_REG_TEST`, `CONFIG_ESP_BIST_HD_AUDIT_CPU`, `CONFIG_ESP_BIST_HD_AUDIT_CSR` | `main/ulp/main.c`, `main/app_controller.c`, `main/ui_dashboard.c` | Verify `LP:REG`, `LP:CSR`, `HP:CPU`, and `HP:CSR` badges are green on LCD and `PASS` in serial monitor. |
+| **SR-2** | H.2.19.3.1 | `CONFIG_ESP_BIST_MEMORY_FLASH_TEST` | `main/ulp/CMakeLists.txt` (`bist_add_crc_postbuild`), `main/app_controller.c` | Verify `LP:CRC` badge is green on LCD and `FLASH_CRC : PASS` at post-boot. |
+| **SR-3** | H.2.19.6 | `CONFIG_ESP_BIST_MEMORY_RAM_TEST`, `CONFIG_ESP_BIST_RAM_PARTITION_SIZE=64`, `CONFIG_ESP_BIST_HD_AUDIT_RAM` | `main/ulp/main.c`, `main/app_controller.c`, `main/ui_dashboard.c` | Verify `LP:MAR`, `LP:ABR`, and `HP:RAM` badges are green on LCD and `RAM=10ms..20ms` in serial log. |
+| **SR-4** | H.2.19.6 / H.2.18 | `CONFIG_ESP_BIST_STACK_TEST` | `main/ulp/main.c`, `main/app_controller.c`, `main/ui_dashboard.c` | Verify `LP:STK` badge is green on LCD every runtime cycle. |
+| **SR-5** | H.2.18.10.4 | `CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000`, `CONFIG_ESP_BIST_HD_AUDIT_QA`, `CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT`, `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=15` | `main/ulp/main.c`, `main/app_controller.c` (`app_controller_step`, `emit_checkpoint`) | Verify `MBX:ACTIVE | QA/IRQ:OK` and incrementing `RX` / `CKPT` counters on LCD; verify Exercise 2 button long-press triggers LP WDT reset. |
+| **SR-6** | H.2.16.7 | `CONFIG_CO2_RELAY_GPIO=4` | `main/relay_actuator.c`, `main/app_controller.c`, `main/ui_dashboard.c` | Verify `RELAY: CLOSED (1)` and `IO4 RDBK: OK` on LCD in normal state, and Exercise 3 fault lockout when `GPIO4` is shorted to `GND`. |
+| **SR-7** | H.2.16.7 / H.2.18 | `CONFIG_CO2_I2C_SDA_GPIO=2`, `CONFIG_CO2_I2C_SCL_GPIO=3`, `CONFIG_CO2_SAMPLE_PERIOD_MS=1000`, `CONFIG_CO2_STUCK_SAMPLE_LIMIT=15` | `main/co2_sensor.c` (`co2_sensor_init`, `co2_sensor_service`, `validate_sample_plausibility`) | Verify live `ppm`, `T`, `RH`, `G`, `IAQ`, and `SENS: OK` on LCD and serial monitor. |
+| **SR-8** | H.2.18 | `CONFIG_CO2_WARNING_THRESHOLD_PPM=800`, `CONFIG_CO2_ALARM_THRESHOLD_PPM=1000`, `CONFIG_CO2_HYSTERESIS_PPM=150`, `CONFIG_CO2_BUTTON_GPIO=28` | `main/app_controller.c` (`evaluate_co2_control_logic`, `poll_user_button`, `app_controller_inject_hang_fault`) | Execute Exercise 1 (breathe on sensor -> `CO2 ALARM - TRIP` at `>= 1000 ppm`, relay opens, recovers `<= 850 ppm`) and Exercise 2 (hold `GPIO28` 2.5s -> LP WDT reset). |
+| **SR-9** | FFI / H.2.19.6 | `CONFIG_SPIRAM=y`, `CONFIG_LV_FONT_MONTSERRAT_12=y`, `CONFIG_LV_FONT_MONTSERRAT_28=y` | `main/ui_dashboard.c` (`ui_dashboard_init`, `ui_dashboard_update`) | Verify 240x284 LCD and WS2812 RGB LED update smoothly while `HP:RAM` March-A and `QA/IRQ` latency checks remain green. |
