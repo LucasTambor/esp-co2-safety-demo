@@ -304,15 +304,15 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 
 ---
 
-### Step 4.5: Industrial HMI Dashboard on 1.83" LCD & WS2812 RGB LED (`main/ui_dashboard.c`)
+### Step 4.5: Industrial HMI Dashboard on 1.83" LCD, WS2812 RGB LED & Audible Speaker Buzzer (`main/ui_dashboard.c`)
 
-`main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD and WS2812 RGB LED (`GPIO27`):
+`main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD, WS2812 RGB LED (`GPIO27`), and I2S PDM Speaker Amplifier (`PA_CTL=GPIO1`, `PDM_P=GPIO7`, `PDM_N=GPIO8`):
 
 - **Freedom From Interference (`[ISS-004]`)**: LVGL draw buffers are allocated in **PSRAM (`buff_spiram = true`)** so SPI LCD DMA transfers never touch the internal SRAM span (`_bist_hp_ram_start`..`_bist_hp_ram_end`) marched by `BIST_HD_AUDIT_RAM`.
 - **240x284 Screen Layout**:
-  1. **Top Status Banner (`y=0..30`)**: Color-coded state (`NORMAL - SAFE`, `CO2 WARNING`, `CO2 ALARM - TRIP`, `FAULT: HANG INJ`) + live LP mailbox heartbeat (`*LP:<count>`).
-  2. **Process & eCO2 Card (`y=33..115`)**: Large 28-pt `eCO2 (ppm)` readout, `W:800 A:1000 Rec<=850 ppm` setpoints, and live `T`, `RH`, `Gas (kOhm)`, and `IAQ`.
-  3. **Fail-Safe Relay & I/O Card (`y=118..154`)**: `RELAY: CLOSED (1)` (green) vs `RELAY: OPEN (0)` (red) badge + `IO4 RDBK: OK/ERR` and `SENS: OK/ERR`.
+  1. **Top Status Banner (`y=0..30`)**: Centered color-coded state (`NORMAL - SAFE`, `CO2 WARNING`, `CO2 ALARM - TRIP`, `FAULT: HANG INJ`).
+  2. **Process & eCO2 Card (`y=33..115`)**: Large 28-pt `eCO2 (ppm)` readout, live LP mailbox heartbeat (`*LP:<count>`), `W:800 A:1000 Rec<=850 ppm` setpoints, and live `T`, `RH`, `Gas (kOhm)`, and `IAQ`.
+  3. **Fail-Safe Relay, Buzzer & I/O Card (`y=118..154`)**: `RELAY: CLOSED (1)` (green) vs `RELAY: OPEN (0)` (red) badge + `IO4:OK/ERR`, `BUZ:ON/OFF`, and `SENS:OK/ERR` status.
   4. **LP<->HP Mailbox Communication Bar (`y=157..197`)**: Live `MBX:ACTIVE | QA/IRQ:OK`, `RX:<count>`, `CKPT:<count>`, and raw `LP_STATUS` hex mask (`M:40000067h`).
   5. **Granular LP BIST & HP Audit Matrix (`y=200..280`)**:
      - Six individual LP-Core BIST badges: `LP:REG`, `LP:CSR`, `LP:MAR`, `LP:ABR`, `LP:STK`, `LP:CRC`.
@@ -322,6 +322,11 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
   - `APP_STATE_NORMAL`: Slow Breathing Green
   - `APP_STATE_WARNING`: Slow Blinking Amber
   - `APP_STATE_CO2_ALARM` / `APP_STATE_PERIPH_FAULT`: Fast Blinking Red
+- **Event-Driven Audible Alarm Buzzer Task (`buzzer_audio_task`)**:
+  - Initializes the BSP speaker codec via `bsp_audio_codec_speaker_init()` (`44.1 kHz` 16-bit mono I2S PDM TX).
+  - Instead of dynamically creating/deleting tasks at runtime (`xTaskCreate` / `vTaskDelete`, which violates MISRA-C Dir 4.12 and risks leaking the `i2s_data` mutex if deleted mid-write), `buzzer_audio_task` is created once at startup and **parks indefinitely (`ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` — 0% CPU usage, zero wakeups)** while the system is in `INIT`, `NORMAL`, or `WARNING`.
+  - When `update_buzzer_state()` detects a transition into `APP_STATE_CO2_ALARM` or `APP_STATE_PERIPH_FAULT`, it wakes `buzzer_audio_task` via `xTaskNotifyGive(s_buzzer_task_handle)`.
+  - While active, the task enables `BSP_FEATURE_SPEAKER` (`GPIO1`) and streams `2.45 kHz` 16-bit PCM bursts (`~185 ms ON / 185 ms OFF` for `CO2_ALARM`; `~93 ms ON / 90 ms OFF` rapid siren for `PERIPH_FAULT`). When the alarm clears, it flushes silence to the DMA ring buffer, disables the speaker PA, and returns to `portMAX_DELAY` sleep.
 
 ---
 

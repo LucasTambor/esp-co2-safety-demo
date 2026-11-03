@@ -6,13 +6,17 @@
 
 #include "ui_dashboard.h"
 #include <stdio.h>
+#include <string.h>
 #include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "bsp/esp_sensairshuttle.h"
 #include "bsp/display.h"
+#include "esp_codec_dev.h"
 #include "led_indicator.h"
 #include "lvgl.h"
 #include "esp_lvgl_port.h"
@@ -22,6 +26,17 @@ static const char *TAG = "ui_dash";
 /* Minimum interval between full LVGL widget text updates (ms) */
 #define UI_REFRESH_INTERVAL_MS  200U
 #define UI_LOCK_TIMEOUT_MS      5U
+
+/* Dedicated Audible Buzzer Task Configuration (using bsp_audio.c):
+ * Streams continuous 44.1 kHz 16-bit mono PCM buffers to the I2S PDM TX DMA
+ * driver during the "ON" phase of each alarm beep and disables the PA during
+ * the "OFF" phase, completely decoupled from the 10 ms safety control loop. */
+#define BUZZER_SAMPLE_RATE_HZ   44100U
+#define BUZZER_CHUNK_SAMPLES    1024U   /* ~23.2 ms per DMA write at 44.1 kHz */
+#define BUZZER_HALF_PERIOD      9U      /* 44100 / (2 * 9) = 2450 Hz resonant piezo/speaker frequency */
+#define BUZZER_AMPLITUDE        28000
+#define BUZZER_TASK_STACK       3072U
+#define BUZZER_TASK_PRIO        4U
 
 /* Industrial dark-theme color palette */
 #define COL_BG_DARK        0x0D1117
@@ -37,8 +52,13 @@ static const char *TAG = "ui_dash";
 static bool s_ui_ready = false;
 static int64_t s_last_ui_update_us = 0;
 static app_state_t s_last_led_state = (app_state_t)(-1);
+static volatile app_state_t s_buzzer_target_state = APP_STATE_INIT;
+static TaskHandle_t s_buzzer_task_handle = NULL;
 
 static led_indicator_handle_t s_leds[BSP_LED_NUM] = {NULL};
+static esp_codec_dev_handle_t s_spk_codec = NULL;
+static int16_t s_buzzer_tone_pcm[BUZZER_CHUNK_SAMPLES];
+static int16_t s_buzzer_silence_pcm[BUZZER_CHUNK_SAMPLES];
 static lv_display_t *s_disp = NULL;
 
 /* LVGL Widget Handles */
@@ -63,6 +83,122 @@ static lv_obj_t *s_lp_badges[6] = {NULL};
 static lv_obj_t *s_lp_labels[6] = {NULL};
 static lv_obj_t *s_hp_badges[3] = {NULL};
 static lv_obj_t *s_hp_labels[3] = {NULL};
+
+static void buzzer_audio_task(void *arg)
+{
+    (void)arg;
+    bool pa_enabled = false;
+
+    while (1) {
+        app_state_t st = s_buzzer_target_state;
+
+        if (st != APP_STATE_CO2_ALARM && st != APP_STATE_PERIPH_FAULT) {
+            if (pa_enabled) {
+                (void)esp_codec_dev_write(s_spk_codec,
+                                          s_buzzer_silence_pcm,
+                                          sizeof(s_buzzer_silence_pcm));
+                (void)bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+                pa_enabled = false;
+            }
+            /* Park task indefinitely (0% CPU usage, zero wakeups) until
+             * ui_dashboard_update() triggers xTaskNotifyGive() on alarm/fault entry. */
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+
+        if (!pa_enabled) {
+            (void)bsp_feature_enable(BSP_FEATURE_SPEAKER, true);
+            pa_enabled = true;
+        }
+
+        /* Number of ~23.2 ms PCM chunks per beep ON phase:
+         * - PERIPH_FAULT: 4 chunks (~93 ms ON / ~90 ms OFF rapid fault siren)
+         * - CO2_ALARM   : 8 chunks (~185 ms ON / ~185 ms OFF industrial alarm) */
+        int on_chunks = (st == APP_STATE_PERIPH_FAULT) ? 4 : 8;
+        TickType_t off_delay = (st == APP_STATE_PERIPH_FAULT)
+                               ? pdMS_TO_TICKS(90)
+                               : pdMS_TO_TICKS(185);
+
+        for (int i = 0; i < on_chunks; i++) {
+            if (s_buzzer_target_state != APP_STATE_CO2_ALARM &&
+                s_buzzer_target_state != APP_STATE_PERIPH_FAULT) {
+                break;
+            }
+            (void)esp_codec_dev_write(s_spk_codec,
+                                      s_buzzer_tone_pcm,
+                                      sizeof(s_buzzer_tone_pcm));
+        }
+
+        /* Flush two silent chunks into the I2S PDM TX DMA ring buffer so it
+         * zeroes out cleanly between beeps instead of repeating the last DMA descriptor */
+        (void)esp_codec_dev_write(s_spk_codec,
+                                  s_buzzer_silence_pcm,
+                                  sizeof(s_buzzer_silence_pcm));
+        (void)esp_codec_dev_write(s_spk_codec,
+                                  s_buzzer_silence_pcm,
+                                  sizeof(s_buzzer_silence_pcm));
+
+        vTaskDelay(off_delay);
+    }
+}
+
+static void buzzer_audio_init(void)
+{
+    for (size_t i = 0; i < BUZZER_CHUNK_SAMPLES; i++) {
+        s_buzzer_tone_pcm[i] = (((i / BUZZER_HALF_PERIOD) & 1U) == 0U)
+                               ? (int16_t)BUZZER_AMPLITUDE
+                               : (int16_t)(-BUZZER_AMPLITUDE);
+    }
+    memset(s_buzzer_silence_pcm, 0, sizeof(s_buzzer_silence_pcm));
+
+    s_spk_codec = bsp_audio_codec_speaker_init();
+    if (s_spk_codec == NULL) {
+        ESP_LOGW(TAG, "Failed to initialize BSP speaker codec");
+        return;
+    }
+
+    esp_codec_dev_sample_info_t fs = {
+        .sample_rate = BUZZER_SAMPLE_RATE_HZ,
+        .channel = 1,
+        .bits_per_sample = 16,
+    };
+    int open_ret = esp_codec_dev_open(s_spk_codec, &fs);
+    if (open_ret != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(TAG, "esp_codec_dev_open failed: %d", open_ret);
+        return;
+    }
+
+    /* Call esp_codec_dev_set_out_vol(100) AFTER esp_codec_dev_open() so dev->output_opened
+     * is true and software volume is set to 0 dB (unity gain). */
+    (void)esp_codec_dev_set_out_vol(s_spk_codec, 100);
+    (void)bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+
+    BaseType_t task_ok = xTaskCreate(buzzer_audio_task,
+                                     "buzzer_task",
+                                     BUZZER_TASK_STACK,
+                                     NULL,
+                                     BUZZER_TASK_PRIO,
+                                     &s_buzzer_task_handle);
+    if (task_ok != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create buzzer_task");
+        return;
+    }
+
+    ESP_LOGI(TAG, "Dedicated BSP Speaker buzzer task started (parked via ulTaskNotifyTake)");
+}
+
+static void update_buzzer_state(app_state_t state)
+{
+    app_state_t prev = s_buzzer_target_state;
+    s_buzzer_target_state = state;
+
+    bool now_alarm = (state == APP_STATE_CO2_ALARM || state == APP_STATE_PERIPH_FAULT);
+    bool was_alarm = (prev == APP_STATE_CO2_ALARM || prev == APP_STATE_PERIPH_FAULT);
+
+    if (now_alarm && !was_alarm && s_buzzer_task_handle != NULL) {
+        xTaskNotifyGive(s_buzzer_task_handle);
+    }
+}
 
 static lv_obj_t *create_card(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h)
 {
@@ -134,15 +270,7 @@ static void build_dashboard_widgets(void)
     s_lbl_banner_state = lv_label_create(s_banner_panel);
     lv_label_set_text(s_lbl_banner_state, "IEC 60730: INIT");
     lv_obj_set_style_text_color(s_lbl_banner_state, lv_color_hex(COL_TEXT_PRIMARY), 0);
-    lv_obj_align(s_lbl_banner_state, LV_ALIGN_LEFT_MID, 2, 0);
-
-    s_lbl_banner_hb = lv_label_create(s_banner_panel);
-    lv_label_set_text(s_lbl_banner_hb, "[LP:--]");
-    lv_obj_set_style_text_color(s_lbl_banner_hb, lv_color_hex(COL_TEXT_PRIMARY), 0);
-#if CONFIG_LV_FONT_MONTSERRAT_12
-    lv_obj_set_style_text_font(s_lbl_banner_hb, &lv_font_montserrat_12, 0);
-#endif
-    lv_obj_align(s_lbl_banner_hb, LV_ALIGN_RIGHT_MID, -2, 0);
+    lv_obj_center(s_lbl_banner_state);
 
     /* 2. Process & eCO2 Telemetry Card (y=33..115, 232x82) */
     lv_obj_t *co2_card = create_card(scr, 4, 33, 232, 82);
@@ -154,6 +282,14 @@ static void build_dashboard_widgets(void)
     lv_obj_set_style_text_font(s_lbl_eco2_val, &lv_font_montserrat_28, 0);
 #endif
     lv_obj_align(s_lbl_eco2_val, LV_ALIGN_TOP_LEFT, 2, 0);
+
+    s_lbl_banner_hb = lv_label_create(co2_card);
+    lv_label_set_text(s_lbl_banner_hb, "[LP:--]");
+    lv_obj_set_style_text_color(s_lbl_banner_hb, lv_color_hex(COL_TEXT_MUTED), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_banner_hb, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_banner_hb, LV_ALIGN_TOP_RIGHT, -2, 6);
 
     s_lbl_eco2_setpoints = lv_label_create(co2_card);
     lv_label_set_text(s_lbl_eco2_setpoints, "W:800 A:1000 R:850");
@@ -193,9 +329,11 @@ static void build_dashboard_widgets(void)
     lv_obj_center(s_lbl_relay_state);
 
     s_lbl_relay_rdbk = lv_label_create(relay_card);
-    lv_label_set_text(s_lbl_relay_rdbk, "IO4 RDBK: OK\nSENS: OK");
+    lv_label_set_text(s_lbl_relay_rdbk, "IO4:OK BUZ:OFF\nSENS: OK");
     lv_obj_set_style_text_color(s_lbl_relay_rdbk, lv_color_hex(COL_TEXT_PRIMARY), 0);
-#if CONFIG_LV_FONT_MONTSERRAT_12
+#if CONFIG_LV_FONT_MONTSERRAT_10
+    lv_obj_set_style_text_font(s_lbl_relay_rdbk, &lv_font_montserrat_10, 0);
+#elif CONFIG_LV_FONT_MONTSERRAT_12
     lv_obj_set_style_text_font(s_lbl_relay_rdbk, &lv_font_montserrat_12, 0);
 #endif
     lv_obj_align(s_lbl_relay_rdbk, LV_ALIGN_RIGHT_MID, -2, 0);
@@ -288,7 +426,7 @@ esp_err_t ui_dashboard_init(void)
         return ESP_OK;
     }
 
-    /* 1. Initialize Addressable WS2812 RGB LED on GPIO27 */
+    /* 1. Initialize Addressable WS2812 RGB LED on GPIO27 & BSP Audio Speaker Buzzer Task */
     int led_cnt = 0;
     if (bsp_led_indicator_create(s_leds, &led_cnt, BSP_LED_NUM) == ESP_OK && led_cnt > 0) {
         update_rgb_led(APP_STATE_INIT);
@@ -296,6 +434,8 @@ esp_err_t ui_dashboard_init(void)
     } else {
         ESP_LOGW(TAG, "Failed to initialize WS2812 RGB LED indicator");
     }
+
+    buzzer_audio_init();
 
     /* 2. Initialize 1.83" 240x284 ST7789P3 SPI LCD via BSP without CST816S touch I2C init
      *    so the shared I2C0 bus remains cleanly owned by the ShuttleBoard-BME690 driver.
@@ -357,9 +497,11 @@ void ui_dashboard_update(const app_telemetry_t *tel)
         return;
     }
 
-    update_rgb_led(tel->state);
-
     int64_t now_us = esp_timer_get_time();
+
+    update_rgb_led(tel->state);
+    update_buzzer_state(tel->state);
+
     bool state_urgent = (tel->state == APP_STATE_PERIPH_FAULT || tel->sensor.sample_updated);
     if (!state_urgent && ((now_us - s_last_ui_update_us) < ((int64_t)UI_REFRESH_INTERVAL_MS * 1000LL))) {
         return;
@@ -398,6 +540,7 @@ void ui_dashboard_update(const app_telemetry_t *tel)
     }
     lv_obj_set_style_bg_color(s_banner_panel, lv_color_hex(banner_col), 0);
     lv_label_set_text(s_lbl_banner_state, banner_txt);
+    lv_obj_center(s_lbl_banner_state);
 
     char buf[64];
     snprintf(buf, sizeof(buf), "%cLP:%" PRIu32,
@@ -422,6 +565,7 @@ void ui_dashboard_update(const app_telemetry_t *tel)
 
     /* 3. Relay & I/O Plausibility Card */
     bool relay_closed = tel->relay.commanded_energized && (tel->relay.actual_pin_level == 1);
+    bool buzzer_active = (tel->state == APP_STATE_CO2_ALARM || tel->state == APP_STATE_PERIPH_FAULT);
     lv_obj_set_style_bg_color(s_relay_badge,
                               lv_color_hex(relay_closed ? COL_OK_GREEN : COL_ALARM_RED), 0);
     snprintf(buf, sizeof(buf), "RELAY: %s (%d)",
@@ -429,8 +573,9 @@ void ui_dashboard_update(const app_telemetry_t *tel)
              tel->relay.actual_pin_level);
     lv_label_set_text(s_lbl_relay_state, buf);
 
-    snprintf(buf, sizeof(buf), "IO4 RDBK: %s\nSENS: %s",
+    snprintf(buf, sizeof(buf), "IO4:%s BUZ:%s\nSENS:%s",
              tel->relay.readback_ok ? "OK" : "ERR",
+             buzzer_active ? "ON" : "OFF",
              tel->sensor.plausible ? "OK" : "ERR");
     lv_label_set_text(s_lbl_relay_rdbk, buf);
 

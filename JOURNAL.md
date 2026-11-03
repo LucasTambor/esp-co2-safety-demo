@@ -156,6 +156,16 @@
   1. In `co2_sensor_service()` (`main/co2_sensor.c`), completely skip `compute_eco2_and_iaq()` while `s_warmup_discard_remaining > 0` (`BME690_WARMUP_DISCARD_PULSES = 3` at a fast `180 ms` warmup interval), keeping `eco2_ppm = 400` and `gas_baseline_ohm = 0` until the hotplate has completed 3 full `320 C` heating pulses.
   2. Seed `gas_baseline_ohm` and `s_ref_hum_rh` only on the first post-warmup thermally-stabilized sample (`~55–85 kOhm`), and compute humidity compensation relative to `s_ref_hum_rh` (`hum_rh - s_ref_hum_rh`) with a 4% clean-air deadband (`ratio >= 0.96 -> 400 ppm`).
 
+### [ISS-016] Dedicated FreeRTOS Task & `esp_codec_dev` Initialization Order for Clean `bsp_audio` Speaker Tone
+- **Iteration**: Post-Iteration 5 Refinement
+- **Symptom**: Calling `esp_codec_dev_write()` once every `200 ms` from the main loop produced a clicking/stuttering sound (or silence when `esp_codec_dev_set_out_vol(100)` was called before `esp_codec_dev_open()`).
+- **Root Cause**:
+  1. In `esp_codec_dev.c`, `esp_codec_dev_set_out_vol()` checks `_verify_codec_setting()`, which fails unless `esp_codec_dev_open()` has already been called! If `set_out_vol(100)` is called before `open()`, `dev->volume` remains `0` (`-96 dB` mute) when `_update_codec_setting()` runs at the end of `esp_codec_dev_open()`.
+  2. Writing a single short buffer from the main loop starves the I2S PDM TX DMA ring buffer between writes (`auto_clear = true`), causing clicks instead of a continuous tone.
+- **Fix / Rule**:
+  1. Call `esp_codec_dev_open(s_spk_codec, &fs)` (`44100 Hz`, `16-bit`, `channel = 1`) **first**, and then call `esp_codec_dev_set_out_vol(s_spk_codec, 100)` (`0 dB` unity gain).
+  2. Spawn a dedicated FreeRTOS task (`buzzer_audio_task`, priority 4) that blocks indefinitely on `ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` (0% CPU overhead when idle, avoiding MISRA-C Dir 4.12 heap churn and `_i2s_lock` mutex leaks that `vTaskDelete()` would cause) and wakes via `xTaskNotifyGive()` on alarm/fault entry to stream back-to-back `1024`-sample (`~23.2 ms`) `2.45 kHz` PCM chunks (`8` chunks = `~185 ms` ON for `CO2_ALARM`, `4` chunks = `~93 ms` ON for `PERIPH_FAULT`), flushing two silent chunks to zero the DMA descriptors cleanly between beeps.
+
 ---
 
 ## 3. Hardware Pinout & Resource Allocation Reference (ESP-SensairShuttle)

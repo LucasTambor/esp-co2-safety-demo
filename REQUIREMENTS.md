@@ -108,11 +108,12 @@ stateDiagram-v2
 ### SR-8: Supervised Application Control, Telemetry & Fault-Injection Verification (IEC 60730 H.2.18)
 - **Description**: The supervised application controller (`main/app_controller.c`) shall execute eCO2 hysteresis control, gate `bist_hd_checkpoint_reached()` on peripheral plausibility, collect read-only LP/HP BIST telemetry (`app_telemetry_t`), and provide a user button mechanism (`GPIO28`) to test fail-closed checkpoint starvation on target hardware.
 
-### SR-9: Non-Interfering Industrial HMI & Visual Diagnostic Telemetry (IEC 60730 FFI)
-- **Description**: The local HMI (`main/ui_dashboard.c`) on the ESP-SensairShuttle 1.83" ST7789P3 LCD (`240x284`) and WS2812 RGB LED (`GPIO27`) shall display real-time process values, relay contact and pad readback status, LP<->HP mailbox frame counters, and individual per-test LP/HP BIST status without interfering with `BIST_HD_AUDIT_RAM` or delaying `bist_hd_checkpoint_reached()`.
+### SR-9: Non-Interfering Industrial HMI, Audible Alarm Buzzer & Visual Diagnostic Telemetry (IEC 60730 FFI / MISRA-C Dir 4.12)
+- **Description**: The local HMI (`main/ui_dashboard.c`) on the ESP-SensairShuttle 1.83" ST7789P3 LCD (`240x284`), WS2812 RGB LED (`GPIO27`), and I2S PDM Speaker (`GPIO1`/`GPIO7`/`GPIO8`) shall display real-time process values, relay contact and pad readback status, buzzer state (`BUZ:ON/OFF`), LP<->HP mailbox frame counters, and individual per-test LP/HP BIST status without interfering with `BIST_HD_AUDIT_RAM` or delaying `bist_hd_checkpoint_reached()`.
 - **Implementation**:
   - LVGL framebuffers are allocated in 8 MB PSRAM (`buff_spiram = true`, `CONFIG_SPIRAM=y`), keeping LCD SPI buffers outside internal SRAM (`_bist_hp_ram_start`..`_bist_hp_ram_end`).
   - `ui_dashboard_update()` uses a bounded `5 ms` LVGL mutex lock (`bsp_display_lock(5)`) and `200 ms` refresh throttling.
+  - Audible alarm tone generation runs in a static-lifecycle FreeRTOS task (`buzzer_audio_task`) that blocks indefinitely on `ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` (0% CPU usage when idle, avoiding runtime heap allocation/deallocation or I2S mutex leaks from `vTaskDelete`) and wakes via `xTaskNotifyGive()` only when `APP_STATE_CO2_ALARM` or `APP_STATE_PERIPH_FAULT` is entered.
 
 ---
 
