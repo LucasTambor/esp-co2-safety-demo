@@ -107,4 +107,18 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
             - Long press  (>= 3.0 s): Inject simulated HP host hang (checkpoint
               starvation) to demonstrate LP companion WDT fail-safe reset.
 
+    menu "ESP RainMaker IIoT Cloud Configuration"
+
+        config CO2_IIOT_REPORT_PERIOD_SEC
+            int "Periodic Cloud Telemetry Reporting Interval (seconds)"
+            range 10 3600
+            default 30
+            help
+                Interval in seconds between periodic batched ESP RainMaker cloud
+                telemetry updates (eCO2, IAQ, Temperature, Humidity, BIST status).
+                Safety state transitions (WARNING, CO2_ALARM, PERIPH_FAULT) are
+                always reported immediately with mobile push alerts.
+
+    endmenu
+
 endmenu

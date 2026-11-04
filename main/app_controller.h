@@ -57,6 +57,32 @@ typedef enum {
 } lp_link_state_t;
 
 /**
+ * @brief ESP RainMaker IIoT connectivity & provisioning state for HMI Screen 2.
+ */
+typedef enum {
+    IIOT_STATE_INIT = 0,         /**< Initializing NVS / Wi-Fi / RainMaker node */
+    IIOT_STATE_PROVISIONING,     /**< BLE Provisioning active; QR code ready to scan */
+    IIOT_STATE_CLAIMING,         /**< Assisted Claiming in progress with RainMaker app */
+    IIOT_STATE_WIFI_CONNECTING,  /**< Provisioned; connecting to Wi-Fi 6 AP */
+    IIOT_STATE_CLOUD_CONNECTED,  /**< Connected to ESP RainMaker MQTT broker (TLS) */
+    IIOT_STATE_DISCONNECTED,     /**< Disconnected from Wi-Fi or MQTT; retrying */
+} iiot_cloud_state_t;
+
+/**
+ * @brief ESP RainMaker provisioning QR payload & cloud status snapshot for HMI.
+ */
+typedef struct {
+    iiot_cloud_state_t state;    /**< Current provisioning / cloud state */
+    bool provisioned;            /**< true once Wi-Fi credentials are saved in NVS */
+    bool qr_valid;               /**< true when qr_payload holds a scannable BLE QR JSON */
+    char qr_payload[160];        /**< JSON payload for lv_qrcode ({"ver":"v1","name":...}) */
+    char service_name[32];       /**< BLE provisioning name (e.g. PROV_xxxxxx) */
+    char pop[16];                /**< Proof-of-Possession pin (e.g. abcd1234) */
+    char node_id[32];            /**< ESP RainMaker unique Node ID (MAC-based) */
+    char status_msg[48];         /**< Human-readable status line for Screen 2 */
+} app_iiot_telemetry_t;
+
+/**
  * @brief Application-level peripheral fault bitmask (triggers checkpoint withholding).
  */
 #define APP_FAULT_NONE               0x0000U
@@ -131,9 +157,10 @@ typedef struct {
     app_lp_bist_telemetry_t lp_bist;      /**< Decoded LP Post-Boot and Runtime BIST status */
     app_hp_audit_telemetry_t hp_audit;    /**< HP CPU, CSR, and RAM audit results & durations */
 
-    /* Sensor & Actuator Snapshots */
+    /* Sensor, Actuator & IIoT Cloud Snapshots */
     co2_sensor_reading_t sensor;          /**< Latest BME690 eCO2, T, RH, P, Gas & plausibility status */
     relay_actuator_status_t relay;        /**< Latest GPIO4 relay state & physical pad readback status */
+    app_iiot_telemetry_t iiot;            /**< Latest ESP RainMaker QR code & cloud connection status */
 } app_telemetry_t;
 
 /**
@@ -145,6 +172,11 @@ const char *app_state_to_str(app_state_t state);
  * @brief Human-readable name for an lp_link_state_t value.
  */
 const char *lp_link_state_to_str(lp_link_state_t link_state);
+
+/**
+ * @brief Human-readable name for an iiot_cloud_state_t value.
+ */
+const char *iiot_cloud_state_to_str(iiot_cloud_state_t cloud_state);
 
 /**
  * @brief Initialize the Supervised Application Controller:
@@ -190,6 +222,23 @@ void app_controller_acknowledge_alarm(void);
  *        detects checkpoint starvation and triggers an LP WDT hardware reset).
  */
 void app_controller_inject_hang_fault(void);
+
+/**
+ * @brief Safely update the eCO2 warning and alarm thresholds from a remote IIoT
+ *        client (ESP RainMaker), enforcing IEC 60730 physical bounds and hysteresis
+ *        separation (warning_ppm >= 450, alarm_ppm <= 4500, and
+ *        alarm_ppm >= warning_ppm + CONFIG_CO2_HYSTERESIS_PPM).
+ *
+ * @param warning_ppm New warning setpoint in ppm (or 0 to keep current warning_ppm)
+ * @param alarm_ppm   New alarm trip setpoint in ppm (or 0 to keep current alarm_ppm)
+ * @param out_warn    Optional pointer to receive the active warning threshold
+ * @param out_alarm   Optional pointer to receive the active alarm threshold
+ * @return ESP_OK if valid and applied, ESP_ERR_INVALID_ARG if rejected by safety clamp
+ */
+esp_err_t app_controller_set_thresholds(uint16_t warning_ppm,
+                                        uint16_t alarm_ppm,
+                                        uint16_t *out_warn,
+                                        uint16_t *out_alarm);
 
 #ifdef __cplusplus
 }

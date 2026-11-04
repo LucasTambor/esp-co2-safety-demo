@@ -31,11 +31,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app_controller.h"
+#include "iiot_rainmaker.h"
 #include "ui_dashboard.h"
 
 static const char *TAG = "co2_safety";
-
-#define TELEMETRY_LOG_EVERY_N 50U
 
 static void log_telemetry_summary(const app_telemetry_t *tel)
 {
@@ -87,26 +86,43 @@ void app_main(void)
 {
     app_telemetry_t tel = {0};
 
+    /* Elevate the supervised safety control loop task above background QM
+     * tasks (LVGL priority 4, RainMaker init/crypto priority 2) on the
+     * single-core ESP32-C5 so CPU-intensive QR rendering or SRP6a/ECDSA math
+     * never starves bist_hd_checkpoint_reached(). Because app_controller_step()
+     * blocks on the LP_STATUS queue for ~25 ms per cycle, it uses < 1% CPU. */
+    vTaskPrioritySet(NULL, 10);
+
     vTaskDelay(pdMS_TO_TICKS(500));
 
     ESP_LOGI(TAG, "==========================================================");
     ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Iteration 5");
     ESP_LOGI(TAG, "==========================================================");
 
-    /* Initialize the 1.83" LCD and WS2812 RGB LED before starting LP Companion
-     * supervision so SPI LCD hardware reset (~150 ms) does not consume the
-     * post-boot checkpoint window ([ISS-009]). */
+    /* Phase 1: Initialize NVS Flash, 1.83" LCD, and WS2812 RGB LED before
+     * starting LP Companion supervision so SPI LCD reset (~150 ms) and NVS
+     * initialization do not consume the post-boot checkpoint window ([ISS-009]). */
+    if (iiot_nvs_init() != ESP_OK) {
+        ESP_LOGW(TAG, "IIoT NVS init warning (continuing in local safety mode)");
+    }
+
     if (ui_dashboard_init() != ESP_OK) {
         ESP_LOGW(TAG, "HMI dashboard init warning (continuing in headless safety mode)");
     }
 
     if (app_controller_init(&tel) != ESP_OK) {
+        iiot_rainmaker_service(&tel);
         ui_dashboard_update(&tel);
         ESP_LOGE(TAG, "Application Controller init failed (app_fault_mask=0x%04" PRIx32 ", state=%s). Awaiting LP Companion WDT reset...",
                  tel.app_fault_mask, app_state_to_str(tel.state));
         return;
     }
 
+    /* Phase 2: Start Wi-Fi/BLE network stack, ESP RainMaker agent, and BLE
+     * provisioning ONLY AFTER app_controller_init() has completed the LP
+     * Post-Boot BIST handshake, peripheral self-tests, and initial warmup loops. */
+    (void)iiot_rainmaker_start_after_app_init();
+    iiot_rainmaker_service(&tel);
     ui_dashboard_update(&tel);
     log_telemetry_summary(&tel);
 
@@ -114,16 +130,12 @@ void app_main(void)
 
     while (1) {
         esp_err_t step_err = app_controller_step(&tel);
+        iiot_rainmaker_service(&tel);
         ui_dashboard_update(&tel);
 
-        if (tel.sensor.sample_updated) {
-            log_sensor_update(&tel);
-        }
-
         bool state_changed = (tel.state != prev_state);
-        bool periodic_log  = (tel.loop_count % TELEMETRY_LOG_EVERY_N) == 0;
-
-        if (state_changed || periodic_log || step_err != ESP_OK) {
+        if (state_changed) {
+            log_sensor_update(&tel);
             log_telemetry_summary(&tel);
             prev_state = tel.state;
         }

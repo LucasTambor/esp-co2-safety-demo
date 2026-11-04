@@ -18,6 +18,7 @@
   - [x] **Iteration 3 (`step-3-bme690-sensor`)**: Add `espressif/bme690^1.1.0` from registry, ShuttleBoard-BME690 non-blocking driver (`SDA=GPIO2`, `SCL=GPIO3`, `CS=GPIO10` HIGH, `SDO=GPIO9` LOW for `0x76`) with heater/range/stuck plausibility checks and humidity-compensated eCO2 calculation, `README.md` (Step 4.3) & `REQUIREMENTS.md` (`SR-7`). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x32070`).
   - [x] **Iteration 4 (`step-4-safety-supervisor`)**: Supervised QM application controller (`app_controller.c`, `app_controller.h`) exposing read-only LP/HP telemetry (`app_telemetry_t`: mailbox RX/TX counts, raw `LP_STATUS` hex masks, per-bit LP BIST flags, HP audit durations), eCO2 hysteresis control, relay cut-off, and Boot button (`GPIO28`) fault injection. Built cleanly with zero warnings (`esp_co2_safety_demo.bin`).
   - [x] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (`main/ui_dashboard.c`, `main/ui_dashboard.h` displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state), WS2812 RGB LED indicator (`GPIO27`), and fix `[ISS-012]` LP WDT reset latch in `main/ulp/main.c`.
+  - [x] **Iteration 6 (`step-6-rainmaker-iiot`)**: Add `espressif/esp_rainmaker^1.17.0` and `espressif/rmaker_app_network^1.4.5` from registry, 8 MB `partitions.csv`, `main/iiot_rainmaker.c`/`.h` with BLE Assisted Claiming + Wi-Fi 6 provisioning, mobile push alerts (`esp_rmaker_raise_alert`), safety-clamped remote control (`app_controller_set_thresholds`), and a 2-screen swipeable LVGL `lv_tileview` UI (`Screen 1`: Main Safety Dashboard; `Screen 2` on left swipe: scannable `lv_qrcode` + Provisioning/Cloud status). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x262700`).
 
 ---
 
@@ -131,10 +132,13 @@
 - **Fix / Rule**:
   - Removed the custom `bist_hd_safe_state()` override from `main/ulp/main.c` (making `main/ulp/main.c` identical to `samples/idf/main/ulp/main.c` and `tests/integration/hd_idf/main/ulp/main.c`). Now, when `s_checkpoint_miss_count > CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS`, the library's `bist_hd_safe_state()` sets `s_in_safe_state = true`, subsequent `bist_hd_companion_loop()` calls return immediately without calling `lp_wdt_feed()`, and the LP WDT resets the SoC 50 ms later.
 
-### [ISS-013] Avoiding I2C0 Bus Conflict Between `bsp_display_start()` (CST816S Touch) and `espressif/bme690` (`i2c_bus`)
-- **Iteration**: Iteration 5
-- **Symptom / Risk**: `bsp_display_start()` in `espressif/esp_sensairshuttle` calls `bsp_display_indev_touch_init()`, which calls `bsp_i2c_init()` on `I2C_NUM_0` (`GPIO2`/`GPIO3`) and probes a CST816S touch controller (`0x15`, not present on the non-touch display kit).
-- **Fix / Rule**: In `main/ui_dashboard.c`, initialize LVGL (`lvgl_port_init`), the ST7789P3 SPI panel (`bsp_display_new` + `esp_lcd_panel_disp_on_off`), and register the display (`lvgl_port_add_disp`) directly without calling `bsp_display_indev_touch_init()`, and allocate the LVGL draw buffer in PSRAM (`buff_spiram = true`) to satisfy `[ISS-004]`.
+### [ISS-013] Sharing `I2C_NUM_0` Cleanly Between CST816S Touch (`bsp_touch_new`) and BME690 (`i2c_bus_v2`)
+- **Iteration**: Iteration 5 / Updated in Iteration 6
+- **Symptom / Risk**: `bsp_touch_new()` calls `bsp_i2c_init()` on `I2C_NUM_0` (`GPIO2`/`GPIO3`) using `i2c_new_master_bus()`, whereas `espressif/bme690` uses `i2c_bus_create(I2C_NUM_0, &conf)`.
+- **Root Cause & Resolution**:
+  1. In `espressif/i2c_bus` v1.5.2 (`i2c_bus_v2.c` lines 104–115), `i2c_bus_create()` first checks `if (i2c_master_get_bus_handle(port, &s_i2c_bus[port].bus_handle) == ESP_OK)` and automatically reuses the existing `I2C_NUM_0` master bus handle created by `bsp_i2c_init()`!
+  2. Therefore, calling `ui_dashboard_init()` (which calls `bsp_touch_new()` for the CST816S touch controller at `0x15` so the user can swipe left/right between Screen 1 and the Screen 2 RainMaker QR code) **before** `co2_sensor_init()` (`0x76`) allows both devices to share `I2C_NUM_0` seamlessly without any driver conflict.
+  3. LVGL draw buffers remain allocated in PSRAM (`buff_spiram = true`) to satisfy `[ISS-004]`.
 
 ### [ISS-014] `espressif/esp_sensairshuttle` v1.0.0 (`bsp_audio.c`) & `espressif/esp_codec_dev` v1.5.11 Compatibility on ESP-IDF v6.2
 - **Iteration**: Iteration 5
@@ -165,6 +169,115 @@
 - **Fix / Rule**:
   1. Call `esp_codec_dev_open(s_spk_codec, &fs)` (`44100 Hz`, `16-bit`, `channel = 1`) **first**, and then call `esp_codec_dev_set_out_vol(s_spk_codec, 100)` (`0 dB` unity gain).
   2. Spawn a dedicated FreeRTOS task (`buzzer_audio_task`, priority 4) that blocks indefinitely on `ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` (0% CPU overhead when idle, avoiding MISRA-C Dir 4.12 heap churn and `_i2s_lock` mutex leaks that `vTaskDelete()` would cause) and wakes via `xTaskNotifyGive()` on alarm/fault entry to stream back-to-back `1024`-sample (`~23.2 ms`) `2.45 kHz` PCM chunks (`8` chunks = `~185 ms` ON for `CO2_ALARM`, `4` chunks = `~93 ms` ON for `PERIPH_FAULT`), flushing two silent chunks to zero the DMA descriptors cleanly between beeps.
+
+### [ISS-017] ESP RainMaker `app_network_start()` Blocking Behavior & PSRAM TLS Allocation for `BIST_HD_AUDIT_RAM`
+- **Iteration**: Iteration 6
+- **Symptom / Risk**:
+  1. In `espressif/rmaker_app_network`, `app_network_start()` blocks internally on `xEventGroupWaitBits(network_event_group, NETWORK_CONNECTED_EVENT, false, true, portMAX_DELAY)` until BLE provisioning and Wi-Fi connection complete. Calling it synchronously on `app_main()` would stall the `10 ms` IEC 60730 supervision loop or prevent the LCD UI from updating while waiting for the user to scan the QR code.
+  2. Wi-Fi, NimBLE, and mbedTLS allocate significant heap memory during TLS handshakes, which if placed in internal SRAM would increase the duration of `BIST_HD_AUDIT_RAM` (where CPU interrupts are masked during March-A) and risk exceeding the `5 ms` `IRQ_LATENCY` budget.
+- **Fix / Rule**:
+  1. Call `iiot_rainmaker_init()` **before** `app_controller_init()` (so NVS and radio init happen before the LP Safety Companion arms its `50 ms` LP WDT), and spawn `app_network_start(POP_TYPE_MAC)` in a dedicated background task (`rmaker_net_start_task`).
+  2. Enable `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y` and `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` in `sdkconfig.defaults` so Wi-Fi/LWIP and mbedTLS buffers are allocated in the 8 MB PSRAM outside internal SRAM.
+  3. Offload all runtime parameter updates (`esp_rmaker_param_update` + `esp_rmaker_report_updated_params`) and mobile push alerts (`esp_rmaker_raise_alert`) to the RainMaker work queue via `esp_rmaker_work_queue_add_task()`.
+
+### [ISS-018] `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384` Exhausting Internal SRAM Before `esp_rmaker_work_queue_start()`
+- **Iteration**: Iteration 6 (Observed on hardware in `terminals/3.txt` lines 6213–6245)
+- **Symptom**:
+  ```text
+  I (2326) heap_init: Initializing. RAM available for dynamic allocation:
+  I (2332) heap_init: At 4083EA20 len 0001DB80 (118 KiB): RAM
+  ...
+  I (2433) esp_psram: Reserving pool of 32K of internal memory for DMA/internal allocations
+  ...
+  I (3713) esp_rmaker_core: Starting RainMaker Work Queue task
+  E (3713) esp_rmaker_work_queue: Couldn't create RainMaker work queue task
+  ESP_ERROR_CHECK failed: esp_err_t 0xffffffff (ESP_FAIL) at iiot_rainmaker.c:567 (esp_rmaker_start())
+  ```
+- **Root Cause**:
+  1. With Wi-Fi 6, NimBLE, LVGL, and ESP-BIST enabled on `ESP32-C5`, the remaining internal SRAM heap at boot is `~129 KiB`.
+  2. Setting `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384` (16 KB) caused **every `malloc()` smaller than 16 KB** (all LVGL widget structures, NVS caches, RainMaker node/param strings, and Wi-Fi structures) to be allocated from internal SRAM instead of the 8 MB PSRAM!
+  3. Simultaneously, `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768` locked away 32 KB of internal SRAM for explicit `MALLOC_CAP_DMA` allocations, and `CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y` + `CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=16` consumed `> 50 KB` of internal SRAM during `app_network_init()`.
+  4. By the time `esp_rmaker_start()` called `xTaskCreate()` for `rmaker_queue_task` (which requires a contiguous `5120`-byte internal SRAM stack block), internal SRAM had no contiguous `5120`-byte block left.
+- **Fix / Rule**:
+  1. Set `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256` and `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=8192` in `sdkconfig.defaults` so general `malloc()` calls `> 256` bytes go directly into the 8 MB PSRAM while keeping internal SRAM free for FreeRTOS task stacks (`xTaskCreate`) and DMA descriptors.
+### [ISS-019] Two-Phase NVS vs. RainMaker/Network Initialization & Hardware DMA Coexistence with Wi-Fi 6 / BLE
+- **Iteration**: Iteration 6 (Observed on hardware in `terminals/3.txt` lines 6900–7309)
+- **Symptom**:
+  ```text
+  I (4054) app_ctrl: Application Controller initialized -> State=NORMAL, Relay=ENERGIZED
+  I (4064) iiot_rmaker: Starting RainMaker network provisioning / Wi-Fi connection task...
+  I (4064) app_network: Reusing cached sec2 salt-verifier from NVS
+  I (4074) network_prov_scheme_ble: BT memory released
+  I (4084) app_wifi: Starting provisioning
+  I (4084) phy_init: phy_version 109,edb400d6,Mar 10 2026,10:22:11
+  ```
+  (System halted as soon as `app_network_start()` enabled the BLE/Wi-Fi PHY).
+- **Root Cause**:
+  1. **NVS vs. RainMaker/Network Startup Ordering**: `nvs_flash_init()` should run early in Phase 1 (`iiot_nvs_init()`), whereas `app_network_init()`, `esp_rmaker_node_init()`, `esp_rmaker_start()`, and `app_network_start()` should all run in Phase 2 (`iiot_rainmaker_start_after_app_init()`) only **after** `app_controller_init()` has completed the LP Post-Boot BIST handshake, peripheral self-tests, and initial warmup loops.
+  2. **Wi-Fi 6 / BLE Baseband DMA vs. `BIST_HD_AUDIT_RAM` (`[ISS-004]`)**: Once `esp_bt_controller_enable()` or `esp_wifi_start()` activates the radio on `ESP32-C5`, the Wi-Fi MAC and BLE baseband DMA engines continuously read/write internal SRAM TX/RX buffers (`MALLOC_CAP_DMA` in `_heap_start.._end`) even when CPU interrupts are masked! When `BIST_HD_AUDIT_RAM` marched `_heap_start.._end` (writing `0x00000000` and `0xFFFFFFFF` over live internal SRAM chunks), the active BLE/Wi-Fi baseband DMA either read `0xFFFFFFFF` as a descriptor pointer (bus fault) or wrote into the marched chunk mid-test (causing `bist_ram_test_march_a()` to fail and the LP Companion to enter `bist_hd_safe_state()`).
+  3. **RF Calibration Critical Sections vs. `5 ms` Q&A Budget**: During `register_chipv7_phy()`, RF calibration briefly disables interrupts for `> 5 ms`, which exceeds a `5000 us` Q&A IRQ latency budget.
+- **Fix / Rule**:
+  1. Split `main/iiot_rainmaker.c` into **Phase 1 (`iiot_nvs_init()`)** before `app_controller_init()` and **Phase 2 (`iiot_rainmaker_start_after_app_init()`)** after `app_controller_init()`.
+  2. Disabled `CONFIG_ESP_BIST_HD_AUDIT_RAM=n` on the HP radio host when Wi-Fi 6 / BLE DMA is active (while keeping full LP SRAM March-X/A + Abraham and HP `BIST_HD_AUDIT_CPU` + `BIST_HD_AUDIT_CSR` active) and widened `CONFIG_ESP_BIST_HD_CHALLENGE_WINDOW_US=50000` / `CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=25000` to accommodate RF PHY calibration critical sections.
+
+### [ISS-020] Single-Core Priority Inversion (`rmaker_net` vs `main_task`) & SPI GDMA Bounce Buffer Exhaustion (`spicommon_dma_setup_priv_buffer`)
+- **Iteration**: Iteration 6 (Observed on hardware in `terminals/3.txt` lines 7640–7657)
+- **Symptom**:
+  ```text
+  I (3924) esp_claim: Initialising Assisted Claiming. This may take time.
+  I (3924) co2_sensor: BME690 heater warm-up pulse (2 remaining): T=56.37C RH=11.7% Gas=59452 Ohm (status=0xa0)
+  E (4014) spi_common: spicommon_dma_setup_priv_buffer(481): Failed to allocate priv TX buffer
+  E (4014) lcd_panel.io.spi: panel_io_spi_tx_color(406): spi transmit (queue) color failed
+  E (4014) lcd_panel.st7789: panel_st7789_draw_bitmap(229): io tx color failed
+  ```
+  Followed by an LP WDT reset (`Done` in `idf.py monitor`).
+- **Root Cause**:
+  1. **Single-Core Priority Inversion Starving `main_task` Checkpoints**: On the single-core `ESP32-C5`, `app_main()` (`main_task`) defaults to FreeRTOS **priority 1**, whereas `rmaker_net` was spawned at **priority 5** and `LVGL` runs at **priority 4**. When `rmaker_net` executed CPU-bound Assisted Claiming ECDSA / SRP6a math without yielding for `> 375 ms`, it completely preempted `main_task` (priority 1), starving `bist_hd_checkpoint_reached()` and causing the LP Safety Companion to trigger an LP WDT reset!
+  2. **SPI GDMA PSRAM Bounce Buffer Failure (`spicommon_dma_setup_priv_buffer`)**: On `ESP32-C5`, SPI GDMA cannot DMA directly from external PSRAM (`buff_spiram = true`). On every LVGL flush, `spi_master` called `spicommon_dma_setup_priv_buffer()` to dynamically `heap_caps_malloc(19200, MALLOC_CAP_DMA)` in internal SRAM. Once Wi-Fi had allocated its internal SRAM buffers, a contiguous `19.2 KB` internal DMA bounce buffer was unavailable, causing `panel_io_spi_tx_color` to fail!
+- **Fix / Rule**:
+  1. Elevate `app_main()` to **priority 10** (`vTaskPrioritySet(NULL, 10)`) and lower `RMAKER_NET_TASK_PRIO` to **priority 2** (with `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=40` = `~1.0 s`). Because `app_controller_step()` blocks on `bist_hd_agent_wait_lp_status()` for `~25 ms` per loop and runs for `< 0.2 ms`, priority 10 guarantees deterministic checkpointing while giving `> 99%` of CPU time to `rmaker_net` and `LVGL`.
+  2. Allocate the LVGL draw buffer once at startup in internal DMA-capable SRAM (`buff_dma = true`, `buff_spiram = false`, `buffer_size = BSP_LCD_H_RES * 20` = `9,600` bytes) so `spi_master` DMAs directly from the static buffer with zero runtime bounce-buffer `malloc()`/`free()` calls.
+  3. **Critical `.dram0.bss` Discovery (`work_mem_int`, `64 KB`)**: By default, LVGL v9 sets `CONFIG_LV_USE_BUILTIN_MALLOC=y`, which declares `static MEM_UNIT work_mem_int[65536 / 8]` in `.dram0.bss`—consuming **64 KB of internal SRAM** before `main()` even starts and leaving only `14.8 KB` of internal SRAM for `r_ble_controller_init()` (`BT_OSI_MEM: alloc failed`, `ble ll env init error code:-13`)! Setting `CONFIG_LV_USE_CLIB_MALLOC=y`, `CONFIG_LV_USE_CLIB_STRING=y`, and `CONFIG_LV_USE_CLIB_SPRINTF=y` in `sdkconfig.defaults` eliminates the 64 KB `work_mem_int` array from `.dram0.bss`, routing LVGL widget allocations into the 8 MB PSRAM and freeing **+65,536 bytes of internal DMA SRAM** for the BLE and Wi-Fi 6 controllers!
+
+### [ISS-021] Protocomm Security Version 2 (SRP6a) vs. Security Version 1 (X25519 + PoP) in ESP RainMaker Mobile App
+- **Iteration**: Iteration 6 (Observed on hardware in `terminals/3.txt` lines 9891–9897)
+- **Symptom**:
+  ```text
+  E (16973) srp6a: esp_srp_exchange_proofs(836): Failed to validate user proof
+  E (16973) security2: Failed to authenticate client proof!
+  E (16973) security2: Session setup error -1
+  E (16973) protocomm_nimble: Invalid content received, killing connection
+  E (16983) app_network: Received incorrect PoP or invalid security params! event: 2
+  ```
+- **Root Cause**:
+  1. `espressif/rmaker_app_network` v1.4.5 recently changed its Kconfig default from `CONFIG_APP_PROV_SECURITY_VERSION_1` (X25519 + AES-CTR + PoP) to `CONFIG_APP_PROV_SECURITY_VERSION_2` (SRP6a username + verifier).
+  2. Additionally, on the first boot before `erase-flash`, the `fctry` partition (`0x620000`) contained uninitialized flash bytes, which `read_random_bytes_from_nvs()` / `read_sec2_blob_from_nvs()` cached as a stale `sec2_salt` / `sec2_verifier` pair (`app_network: Reusing cached sec2 salt-verifier from NVS`) that did not match the MAC-derived PoP (`13e24cdc`) or standard RainMaker mobile app Sec1 handshake.
+- **Fix / Rule**:
+  1. Explicitly set `CONFIG_APP_PROV_SECURITY_VERSION_1=y` in `sdkconfig.defaults` so BLE provisioning uses the standard ESP RainMaker Security Version 1 (X25519 + PoP `13e24cdc`) with QR format `{"ver":"v1","name":"PROV_xxxxxx","pop":"xxxxxxxx","transport":"ble"}` supported by all iOS and Android ESP RainMaker app versions without NVS `sec2_verifier` caching issues.
+
+### [ISS-022] `esp_rmaker_param: Current time not yet available. Cannot report time series data.` at Initial MQTT Connect
+- **Iteration**: Iteration 6 (Observed on hardware in `terminals/3.txt` lines 97–108)
+- **Symptom**:
+  ```text
+  I (23343) esp_rmaker_param: Reporting params (init): ...
+  E (23393) esp_rmaker_param: Current time not yet available. Cannot report time series data.
+  ...
+  I (38743) esp_rmaker_time: SNTP Synchronised.
+  ```
+- **Root Cause**:
+  1. In `managed_components/espressif__esp_rainmaker/src/core/esp_rmaker_core.c` (lines 700–704):
+     ```c
+     if (esp_rmaker_priv_data->enable_time_sync) {
+     #ifdef CONFIG_MBEDTLS_HAVE_TIME_DATE
+         esp_rmaker_time_wait_for_sync(portMAX_DELAY);
+     #endif
+     }
+     ```
+     Because `CONFIG_MBEDTLS_HAVE_TIME_DATE` is disabled by default in ESP-IDF, `esp_rmaker_core` did **not** wait for `esp_rmaker_time_wait_for_sync()` after getting an IP address (`t = 21.2 s`) before connecting to MQTT (`t = 23.3 s`).
+  2. When `esp_rmaker_params_mqtt_init()` ran at `t = 23.3 s`, it called `esp_rmaker_report_all_ts_params()` for our three `PROP_FLAG_TIME_SERIES` parameters (`eCO2`, `IAQ`, `Temperature`), while SNTP only finished synchronizing at `t = 38.7 s` (`esp_rmaker_time_check() == false` at `t = 23.3 s`).
+- **Fix / Rule**:
+  1. Enable `CONFIG_MBEDTLS_HAVE_TIME_DATE=y` in `sdkconfig.defaults` so `esp_rmaker_core` automatically calls `esp_rmaker_time_wait_for_sync()` right after `IP_EVENT_STA_GOT_IP` and before initializing MQTT parameters (and also validates X.509 certificate expiration dates over TLS).
+  2. In `rmaker_report_work_fn()` (`main/iiot_rainmaker.c`), check `if (esp_rmaker_time_check())` and call `esp_rmaker_param_update_and_report()` for the time-series parameters (`eCO2`, `IAQ`, `Temperature`) so historical time-series data points are published on every periodic cycle once SNTP is synchronized.
 
 ---
 

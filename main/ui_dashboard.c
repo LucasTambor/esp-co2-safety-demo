@@ -14,12 +14,15 @@
 #include "esp_timer.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_lcd_touch.h"
 #include "bsp/esp_sensairshuttle.h"
 #include "bsp/display.h"
+#include "bsp/touch.h"
 #include "esp_codec_dev.h"
 #include "led_indicator.h"
 #include "lvgl.h"
 #include "esp_lvgl_port.h"
+#include "esp_lvgl_port_touch.h"
 
 static const char *TAG = "ui_dash";
 
@@ -60,8 +63,14 @@ static esp_codec_dev_handle_t s_spk_codec = NULL;
 static int16_t s_buzzer_tone_pcm[BUZZER_CHUNK_SAMPLES];
 static int16_t s_buzzer_silence_pcm[BUZZER_CHUNK_SAMPLES];
 static lv_display_t *s_disp = NULL;
+static esp_lcd_touch_handle_t s_touch_handle = NULL;
 
-/* LVGL Widget Handles */
+/* Root 2-Screen Horizontal Tileview (Tile 0: Main Dashboard, Tile 1: RainMaker QR) */
+static lv_obj_t *s_tileview = NULL;
+static lv_obj_t *s_tile_main = NULL;
+static lv_obj_t *s_tile_qr = NULL;
+
+/* Screen 1 (Main Safety Dashboard) LVGL Widget Handles */
 static lv_obj_t *s_banner_panel = NULL;
 static lv_obj_t *s_lbl_banner_state = NULL;
 static lv_obj_t *s_lbl_banner_hb = NULL;
@@ -83,6 +92,16 @@ static lv_obj_t *s_lp_badges[6] = {NULL};
 static lv_obj_t *s_lp_labels[6] = {NULL};
 static lv_obj_t *s_hp_badges[3] = {NULL};
 static lv_obj_t *s_hp_labels[3] = {NULL};
+
+/* Screen 2 (ESP RainMaker QR Code & Provisioning Status) LVGL Widget Handles */
+static lv_obj_t *s_qr_banner_panel = NULL;
+static lv_obj_t *s_lbl_qr_banner = NULL;
+static lv_obj_t *s_qr_status_badge = NULL;
+static lv_obj_t *s_lbl_qr_status = NULL;
+static lv_obj_t *s_qr_widget = NULL;
+static lv_obj_t *s_lbl_qr_creds = NULL;
+static lv_obj_t *s_lbl_qr_node = NULL;
+static char s_last_qr_payload[160] = {0};
 
 static void buzzer_audio_task(void *arg)
 {
@@ -249,15 +268,10 @@ static void set_badge_status(lv_obj_t *box, bool valid, bool pass)
     lv_obj_set_style_bg_color(box, lv_color_hex(col), 0);
 }
 
-static void build_dashboard_widgets(void)
+static void build_screen1_main_dashboard(lv_obj_t *parent)
 {
-    lv_obj_t *scr = lv_screen_active();
-    lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG_DARK), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    lv_obj_set_scrollable(scr, false);
-
     /* 1. Top Status Banner (y=0..30, 240x30) */
-    s_banner_panel = lv_obj_create(scr);
+    s_banner_panel = lv_obj_create(parent);
     lv_obj_set_pos(s_banner_panel, 0, 0);
     lv_obj_set_size(s_banner_panel, BSP_LCD_H_RES, 30);
     lv_obj_set_style_bg_color(s_banner_panel, lv_color_hex(COL_INIT_BLUE), 0);
@@ -273,7 +287,7 @@ static void build_dashboard_widgets(void)
     lv_obj_center(s_lbl_banner_state);
 
     /* 2. Process & eCO2 Telemetry Card (y=33..115, 232x82) */
-    lv_obj_t *co2_card = create_card(scr, 4, 33, 232, 82);
+    lv_obj_t *co2_card = create_card(parent, 4, 33, 232, 82);
 
     s_lbl_eco2_val = lv_label_create(co2_card);
     lv_label_set_text(s_lbl_eco2_val, "400 ppm");
@@ -284,12 +298,15 @@ static void build_dashboard_widgets(void)
     lv_obj_align(s_lbl_eco2_val, LV_ALIGN_TOP_LEFT, 2, 0);
 
     s_lbl_banner_hb = lv_label_create(co2_card);
-    lv_label_set_text(s_lbl_banner_hb, "[LP:--]");
+    lv_label_set_text(s_lbl_banner_hb, "BLE\nLP:--");
     lv_obj_set_style_text_color(s_lbl_banner_hb, lv_color_hex(COL_TEXT_MUTED), 0);
-#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_align(s_lbl_banner_hb, LV_TEXT_ALIGN_RIGHT, 0);
+#if CONFIG_LV_FONT_MONTSERRAT_10
+    lv_obj_set_style_text_font(s_lbl_banner_hb, &lv_font_montserrat_10, 0);
+#elif CONFIG_LV_FONT_MONTSERRAT_12
     lv_obj_set_style_text_font(s_lbl_banner_hb, &lv_font_montserrat_12, 0);
 #endif
-    lv_obj_align(s_lbl_banner_hb, LV_ALIGN_TOP_RIGHT, -2, 6);
+    lv_obj_align(s_lbl_banner_hb, LV_ALIGN_TOP_RIGHT, -2, 2);
 
     s_lbl_eco2_setpoints = lv_label_create(co2_card);
     lv_label_set_text(s_lbl_eco2_setpoints, "W:800 A:1000 R:850");
@@ -308,7 +325,7 @@ static void build_dashboard_widgets(void)
     lv_obj_align(s_lbl_env_vals, LV_ALIGN_BOTTOM_LEFT, 2, 0);
 
     /* 3. Fail-Safe Relay & Digital I/O Readback Card (y=118..154, 232x36) */
-    lv_obj_t *relay_card = create_card(scr, 4, 118, 232, 36);
+    lv_obj_t *relay_card = create_card(parent, 4, 118, 232, 36);
 
     s_relay_badge = lv_obj_create(relay_card);
     lv_obj_set_pos(s_relay_badge, 0, 0);
@@ -339,7 +356,7 @@ static void build_dashboard_widgets(void)
     lv_obj_align(s_lbl_relay_rdbk, LV_ALIGN_RIGHT_MID, -2, 0);
 
     /* 4. LP <-> HP Mailbox Communication Bar (y=157..197, 232x40) */
-    s_mbx_panel = create_card(scr, 4, 157, 232, 40);
+    s_mbx_panel = create_card(parent, 4, 157, 232, 40);
 
     s_lbl_mbx_line1 = lv_label_create(s_mbx_panel);
     lv_label_set_text(s_lbl_mbx_line1, "LP<->HP MBX: HANDSHAKE");
@@ -358,7 +375,7 @@ static void build_dashboard_widgets(void)
     lv_obj_align(s_lbl_mbx_line2, LV_ALIGN_BOTTOM_LEFT, 2, 0);
 
     /* 5. Granular LP-Core BIST & HP Host Audit Matrix (y=200..280, 232x80) */
-    lv_obj_t *bist_card = create_card(scr, 4, 200, 232, 80);
+    lv_obj_t *bist_card = create_card(parent, 4, 200, 232, 80);
 
     static const char *const lp_names[6] = {
         "LP:REG", "LP:CSR", "LP:MAR", "LP:ABR", "LP:STK", "LP:CRC"
@@ -379,6 +396,123 @@ static void build_dashboard_widgets(void)
                      i * 75, 48, 72, 22,
                      hp_names[i], &s_hp_badges[i], &s_hp_labels[i]);
     }
+}
+
+static void build_screen2_rainmaker_qr(lv_obj_t *parent)
+{
+    /* 1. Top Banner (y=0..30, 240x30) */
+    s_qr_banner_panel = lv_obj_create(parent);
+    lv_obj_set_pos(s_qr_banner_panel, 0, 0);
+    lv_obj_set_size(s_qr_banner_panel, BSP_LCD_H_RES, 30);
+    lv_obj_set_style_bg_color(s_qr_banner_panel, lv_color_hex(COL_INIT_BLUE), 0);
+    lv_obj_set_style_bg_opa(s_qr_banner_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_qr_banner_panel, 0, 0);
+    lv_obj_set_style_radius(s_qr_banner_panel, 0, 0);
+    lv_obj_set_style_pad_all(s_qr_banner_panel, 4, 0);
+    lv_obj_set_scrollable(s_qr_banner_panel, false);
+
+    s_lbl_qr_banner = lv_label_create(s_qr_banner_panel);
+    lv_label_set_text(s_lbl_qr_banner, "ESP RAINMAKER IIoT");
+    lv_obj_set_style_text_color(s_lbl_qr_banner, lv_color_hex(COL_TEXT_PRIMARY), 0);
+    lv_obj_center(s_lbl_qr_banner);
+
+    /* 2. Provisioning & Cloud Status Badge (y=34..62, 232x28) */
+    s_qr_status_badge = lv_obj_create(parent);
+    lv_obj_set_pos(s_qr_status_badge, 4, 34);
+    lv_obj_set_size(s_qr_status_badge, 232, 28);
+    lv_obj_set_style_bg_color(s_qr_status_badge, lv_color_hex(COL_INIT_BLUE), 0);
+    lv_obj_set_style_bg_opa(s_qr_status_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_qr_status_badge, 0, 0);
+    lv_obj_set_style_radius(s_qr_status_badge, 5, 0);
+    lv_obj_set_style_pad_all(s_qr_status_badge, 2, 0);
+    lv_obj_set_scrollable(s_qr_status_badge, false);
+
+    s_lbl_qr_status = lv_label_create(s_qr_status_badge);
+    lv_label_set_text(s_lbl_qr_status, "SCAN QR IN RAINMAKER APP");
+    lv_obj_set_style_text_color(s_lbl_qr_status, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_qr_status, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_center(s_lbl_qr_status);
+
+    /* 3. Centered Scannable QR Code Card (y=66..222, 156x156 centered) */
+    lv_obj_t *qr_frame = lv_obj_create(parent);
+    lv_obj_set_size(qr_frame, 154, 154);
+    lv_obj_align(qr_frame, LV_ALIGN_TOP_MID, 0, 66);
+    lv_obj_set_style_bg_color(qr_frame, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(qr_frame, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(qr_frame, lv_color_hex(COL_CARD_BORDER), 0);
+    lv_obj_set_style_border_width(qr_frame, 2, 0);
+    lv_obj_set_style_radius(qr_frame, 6, 0);
+    lv_obj_set_style_pad_all(qr_frame, 4, 0);
+    lv_obj_set_scrollable(qr_frame, false);
+
+#if LV_USE_QRCODE
+    s_qr_widget = lv_qrcode_create(qr_frame);
+    lv_qrcode_set_size(s_qr_widget, 138);
+    lv_qrcode_set_dark_color(s_qr_widget, lv_color_hex(0x000000));
+    lv_qrcode_set_light_color(s_qr_widget, lv_color_hex(0xFFFFFF));
+    const char *default_qr = "{\"ver\":\"v1\",\"name\":\"PROV_CO2\",\"pop\":\"abcd1234\",\"transport\":\"ble\"}";
+    lv_qrcode_update(s_qr_widget, default_qr, (uint32_t)strlen(default_qr));
+    lv_obj_center(s_qr_widget);
+#else
+    lv_obj_t *lbl_no_qr = lv_label_create(qr_frame);
+    lv_label_set_text(lbl_no_qr, "Enable\nLV_USE_QRCODE");
+    lv_obj_center(lbl_no_qr);
+#endif
+
+    /* 4. Credentials & Node Info Footer Card (y=224..280, 232x56) */
+    lv_obj_t *info_card = create_card(parent, 4, 224, 232, 56);
+
+    s_lbl_qr_creds = lv_label_create(info_card);
+    lv_label_set_text(s_lbl_qr_creds, "BLE: PROV_------ | PoP: --------");
+    lv_obj_set_style_text_color(s_lbl_qr_creds, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_qr_creds, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_qr_creds, LV_ALIGN_TOP_MID, 0, 2);
+
+    s_lbl_qr_node = lv_label_create(info_card);
+    lv_label_set_text(s_lbl_qr_node, "< Swipe Right for Safety Dashboard");
+    lv_obj_set_style_text_color(s_lbl_qr_node, lv_color_hex(COL_TEXT_MUTED), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_10
+    lv_obj_set_style_text_font(s_lbl_qr_node, &lv_font_montserrat_10, 0);
+#elif CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_qr_node, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_align(s_lbl_qr_node, LV_ALIGN_BOTTOM_MID, 0, -2);
+}
+
+static void build_dashboard_widgets(void)
+{
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG_DARK), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_set_scrollable(scr, false);
+
+    /* Create horizontal 2-tile container (240x284):
+     * - Tile (0, 0): Main IEC 60730 Safety Dashboard (swipe left -> Tile 1)
+     * - Tile (1, 0): ESP RainMaker QR Code & Provisioning Status (swipe right -> Tile 0) */
+    s_tileview = lv_tileview_create(scr);
+    lv_obj_set_pos(s_tileview, 0, 0);
+    lv_obj_set_size(s_tileview, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_bg_color(s_tileview, lv_color_hex(COL_BG_DARK), 0);
+    lv_obj_set_style_bg_opa(s_tileview, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(s_tileview, LV_SCROLLBAR_MODE_OFF);
+
+    s_tile_main = lv_tileview_add_tile(s_tileview, 0, 0, LV_DIR_RIGHT);
+    s_tile_qr   = lv_tileview_add_tile(s_tileview, 1, 0, LV_DIR_LEFT);
+
+    lv_obj_set_style_bg_color(s_tile_main, lv_color_hex(COL_BG_DARK), 0);
+    lv_obj_set_style_bg_opa(s_tile_main, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(s_tile_main, 0, 0);
+
+    lv_obj_set_style_bg_color(s_tile_qr, lv_color_hex(COL_BG_DARK), 0);
+    lv_obj_set_style_bg_opa(s_tile_qr, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(s_tile_qr, 0, 0);
+
+    build_screen1_main_dashboard(s_tile_main);
+    build_screen2_rainmaker_qr(s_tile_qr);
 }
 
 static void update_rgb_led(app_state_t state)
@@ -437,8 +571,7 @@ esp_err_t ui_dashboard_init(void)
 
     buzzer_audio_init();
 
-    /* 2. Initialize 1.83" 240x284 ST7789P3 SPI LCD via BSP without CST816S touch I2C init
-     *    so the shared I2C0 bus remains cleanly owned by the ShuttleBoard-BME690 driver.
+    /* 2. Initialize 1.83" 240x284 ST7789P3 SPI LCD via BSP.
      *    Allocate LVGL draw buffers in PSRAM (buff_spiram = true) so SPI LCD DMA stays
      *    outside the internal SRAM span marched by BIST_HD_AUDIT_RAM ([ISS-004]). */
     const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
@@ -447,7 +580,7 @@ esp_err_t ui_dashboard_init(void)
     esp_lcd_panel_handle_t panel_handle = NULL;
     esp_lcd_panel_io_handle_t io_handle = NULL;
     const bsp_display_config_t bsp_disp_cfg = {
-        .max_transfer_sz = (BSP_LCD_H_RES * 40) * sizeof(uint16_t),
+        .max_transfer_sz = (BSP_LCD_H_RES * 20) * sizeof(uint16_t),
     };
     ESP_ERROR_CHECK(bsp_display_new(&bsp_disp_cfg, &panel_handle, &io_handle));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
@@ -455,7 +588,7 @@ esp_err_t ui_dashboard_init(void)
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io_handle,
         .panel_handle = panel_handle,
-        .buffer_size = BSP_LCD_H_RES * 40,
+        .buffer_size = BSP_LCD_H_RES * 20,
         .double_buffer = false,
         .hres = BSP_LCD_H_RES,
         .vres = BSP_LCD_V_RES,
@@ -466,8 +599,8 @@ esp_err_t ui_dashboard_init(void)
             .mirror_y = false,
         },
         .flags = {
-            .buff_dma = false,
-            .buff_spiram = true,
+            .buff_dma = true,
+            .buff_spiram = false,
 #if LVGL_VERSION_MAJOR >= 9
             .swap_bytes = (BSP_LCD_BIGENDIAN ? true : false),
 #endif
@@ -481,13 +614,29 @@ esp_err_t ui_dashboard_init(void)
         return ESP_FAIL;
     }
 
+    /* 3. Initialize CST816S Capacitive Touch Input for Horizontal Tileview Swiping.
+     *    Note: i2c_bus_v2 in co2_sensor.c automatically reuses bsp_i2c_init()'s
+     *    I2C_NUM_0 master bus handle via i2c_master_get_bus_handle(), so CST816S
+     *    (0x15) and BME690 (0x76) share I2C_NUM_0 cleanly. */
+    if (bsp_touch_new(NULL, &s_touch_handle) == ESP_OK && s_touch_handle != NULL) {
+        const lvgl_port_touch_cfg_t touch_cfg = {
+            .disp = s_disp,
+            .handle = s_touch_handle,
+        };
+        if (lvgl_port_add_touch(&touch_cfg) != NULL) {
+            ESP_LOGI(TAG, "CST816S touch controller registered (swipe left for RainMaker QR screen)");
+        }
+    } else {
+        ESP_LOGW(TAG, "Touch controller not detected; dashboard running in non-touch mode");
+    }
+
     if (bsp_display_lock(100)) {
         build_dashboard_widgets();
         bsp_display_unlock();
     }
 
     s_ui_ready = true;
-    ESP_LOGI(TAG, "1.83\" ST7789P3 LCD dashboard initialized (%dx%d)", BSP_LCD_H_RES, BSP_LCD_V_RES);
+    ESP_LOGI(TAG, "1.83\" ST7789P3 LCD 2-screen tileview initialized (%dx%d)", BSP_LCD_H_RES, BSP_LCD_V_RES);
     return ESP_OK;
 }
 
@@ -512,7 +661,9 @@ void ui_dashboard_update(const app_telemetry_t *tel)
     }
     s_last_ui_update_us = now_us;
 
-    /* 1. Top Banner */
+    /* ======================================================================
+     * SCREEN 1 (Tile 0,0): Main IEC 60730 Safety Dashboard
+     * ====================================================================== */
     uint32_t banner_col = COL_OK_GREEN;
     const char *banner_txt = "NORMAL - SAFE";
     switch (tel->state) {
@@ -542,8 +693,9 @@ void ui_dashboard_update(const app_telemetry_t *tel)
     lv_label_set_text(s_lbl_banner_state, banner_txt);
     lv_obj_center(s_lbl_banner_state);
 
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%cLP:%" PRIu32,
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s\n%cLP:%" PRIu32,
+             iiot_cloud_state_to_str(tel->iiot.state),
              (tel->lp_rx_count & 1U) ? '*' : ' ',
              tel->lp_rx_count % 10000U);
     lv_label_set_text(s_lbl_banner_hb, buf);
@@ -606,9 +758,63 @@ void ui_dashboard_update(const app_telemetry_t *tel)
     snprintf(buf, sizeof(buf), "HP:CSR %" PRIu32 "m", tel->hp_audit.csr_duration_ms);
     lv_label_set_text(s_hp_labels[1], buf);
 
+#ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
     set_badge_status(s_hp_badges[2], tel->hp_audit.ram_valid, tel->hp_audit.ram_pass);
     snprintf(buf, sizeof(buf), "HP:RAM %" PRIu32 "m", tel->hp_audit.ram_duration_ms);
+#else
+    set_badge_status(s_hp_badges[2], (tel->lp_rx_count > 0), tel->hp_audit.qa_and_irq_ok);
+    snprintf(buf, sizeof(buf), "HP:QA/IRQ");
+#endif
     lv_label_set_text(s_hp_labels[2], buf);
+
+    /* ======================================================================
+     * SCREEN 2 (Tile 1,0): ESP RainMaker QR Code & Provisioning Status
+     * ====================================================================== */
+    uint32_t qr_col = COL_INIT_BLUE;
+    switch (tel->iiot.state) {
+    case IIOT_STATE_CLOUD_CONNECTED:
+        qr_col = COL_OK_GREEN;
+        break;
+    case IIOT_STATE_CLAIMING:
+    case IIOT_STATE_WIFI_CONNECTING:
+        qr_col = COL_WARN_AMBER;
+        break;
+    case IIOT_STATE_DISCONNECTED:
+        qr_col = COL_ALARM_RED;
+        break;
+    case IIOT_STATE_PROVISIONING:
+    case IIOT_STATE_INIT:
+    default:
+        qr_col = COL_INIT_BLUE;
+        break;
+    }
+    lv_obj_set_style_bg_color(s_qr_banner_panel, lv_color_hex(qr_col), 0);
+    lv_obj_set_style_bg_color(s_qr_status_badge, lv_color_hex(qr_col), 0);
+
+    if (tel->iiot.status_msg[0] != '\0') {
+        lv_label_set_text(s_lbl_qr_status, tel->iiot.status_msg);
+    }
+
+#if LV_USE_QRCODE
+    if (tel->iiot.qr_valid &&
+        tel->iiot.qr_payload[0] != '\0' &&
+        strcmp(s_last_qr_payload, tel->iiot.qr_payload) != 0) {
+        snprintf(s_last_qr_payload, sizeof(s_last_qr_payload), "%s", tel->iiot.qr_payload);
+        lv_qrcode_update(s_qr_widget, s_last_qr_payload, (uint32_t)strlen(s_last_qr_payload));
+    }
+#endif
+
+    if (tel->iiot.service_name[0] != '\0') {
+        snprintf(buf, sizeof(buf), "BLE:%s | PoP:%s",
+                 tel->iiot.service_name,
+                 (tel->iiot.pop[0] != '\0') ? tel->iiot.pop : "none");
+        lv_label_set_text(s_lbl_qr_creds, buf);
+    }
+
+    if (tel->iiot.node_id[0] != '\0') {
+        snprintf(buf, sizeof(buf), "Node:%s  < Swipe Right", tel->iiot.node_id);
+        lv_label_set_text(s_lbl_qr_node, buf);
+    }
 
     bsp_display_unlock();
 }
