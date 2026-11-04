@@ -389,7 +389,7 @@ static void build_screen1_main_dashboard(lv_obj_t *parent)
     }
 
     static const char *const hp_names[3] = {
-        "HP:CPU --", "HP:CSR --", "HP:RAM --"
+        "HP:CPU", "HP:CSR", "HP:RAM"
     };
     for (int i = 0; i < 3; i++) {
         create_badge(bist_card,
@@ -751,21 +751,12 @@ void ui_dashboard_update(const app_telemetry_t *tel)
     set_badge_status(s_lp_badges[5], tel->lp_bist.postboot_received, tel->lp_bist.pb_flash_crc);
 
     set_badge_status(s_hp_badges[0], tel->hp_audit.cpu_valid, tel->hp_audit.cpu_pass);
-    snprintf(buf, sizeof(buf), "HP:CPU %" PRIu32 "m", tel->hp_audit.cpu_duration_ms);
-    lv_label_set_text(s_hp_labels[0], buf);
-
     set_badge_status(s_hp_badges[1], tel->hp_audit.csr_valid, tel->hp_audit.csr_pass);
-    snprintf(buf, sizeof(buf), "HP:CSR %" PRIu32 "m", tel->hp_audit.csr_duration_ms);
-    lv_label_set_text(s_hp_labels[1], buf);
-
 #ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
     set_badge_status(s_hp_badges[2], tel->hp_audit.ram_valid, tel->hp_audit.ram_pass);
-    snprintf(buf, sizeof(buf), "HP:RAM %" PRIu32 "m", tel->hp_audit.ram_duration_ms);
 #else
     set_badge_status(s_hp_badges[2], (tel->lp_rx_count > 0), tel->hp_audit.qa_and_irq_ok);
-    snprintf(buf, sizeof(buf), "HP:QA/IRQ");
 #endif
-    lv_label_set_text(s_hp_labels[2], buf);
 
     /* ======================================================================
      * SCREEN 2 (Tile 1,0): ESP RainMaker QR Code & Provisioning Status
