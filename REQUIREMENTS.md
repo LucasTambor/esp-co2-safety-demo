@@ -31,6 +31,7 @@ The system follows the **IEC 60730-1 Annex H (Class B)** functional safety stand
 | **HAZ-7** | Detached, unpowered, unheated, out-of-range, or frozen environmental/CO2 sensor causing silent under-reporting of hazardous CO2 levels | Disconnected ShuttleBoard-BME690 daughterboard, I2C bus fault (`SDA`/`SCL`), MOX heater failure, ADC/register freeze | **H.2.16.7 / H.2.18** (Input/Sensor plausibility & communication monitoring) | Verify BME690 I2C ACK and `chip_id == 0x61`, verify MOX heater stability (`BME69X_GASM_VALID_MSK | BME69X_HEAT_STAB_MSK`), enforce physical bounds (`T`, `RH`, `P`, `Gas`), detect frozen consecutive samples (`CONFIG_CO2_STUCK_SAMPLE_LIMIT`), and force relay de-energization + withhold checkpoints on any plausibility fault. |
 | **HAZ-8** | Relay contact chatter / rapid oscillation when ambient CO2 hovers near the alarm threshold | Sensor noise or turbulent airflow around the trip setpoint | **H.2.18** (Deterministic state transition & hysteresis control) | Enforce a deadband hysteresis (`CONFIG_CO2_HYSTERESIS_PPM = 150 ppm`) below `CONFIG_CO2_ALARM_THRESHOLD_PPM` (`1000 ppm`) and optional manual operator acknowledgement (`CONFIG_CO2_RELAY_MANUAL_LATCH`) before re-energizing the relay. |
 | **HAZ-9** | QM HMI / LCD DMA activity corrupting internal SRAM during `BIST_HD_AUDIT_RAM` or blocking the control loop | SPI LCD DMA writing into internal DRAM while CPU interrupts are masked during March-A, or LVGL mutex contention | **H.2.19.6 / FFI** (Freedom From Interference) | Allocate LVGL draw buffers in external 8 MB PSRAM (`buff_spiram = true`) outside `_bist_hp_ram_start`..`_bist_hp_ram_end`, and use non-blocking `5 ms` lock timeouts (`bsp_display_lock(5)`) in `ui_dashboard_update()`. |
+| **HAZ-10** | QM IIoT network stack (Wi-Fi 6, BLE, mbedTLS, MQTT) delaying safety loop checkpoints, exhausting internal SRAM during `BIST_HD_AUDIT_RAM`, or issuing unsafe remote relay/threshold commands | Blocking network connect call, TLS handshake buffers in internal SRAM, or unauthorized/invalid remote parameter write | **H.2.18 / FFI** (Freedom From Interference & Input Plausibility) | Run `app_network_start()` in a separate task; route Wi-Fi/LWIP and mbedTLS allocations to PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`, `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`); offload MQTT reports to `esp_rmaker_work_queue_add_task()`; enforce `PROP_FLAG_READ` on relay state and clamp remote thresholds via `app_controller_set_thresholds()`. |
 
 ---
 
@@ -115,9 +116,16 @@ stateDiagram-v2
   - `ui_dashboard_update()` uses a bounded `5 ms` LVGL mutex lock (`bsp_display_lock(5)`) and `200 ms` refresh throttling.
   - Audible alarm tone generation runs in a static-lifecycle FreeRTOS task (`buzzer_audio_task`) that blocks indefinitely on `ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` (0% CPU usage when idle, avoiding runtime heap allocation/deallocation or I2S mutex leaks from `vTaskDelete`) and wakes via `xTaskNotifyGive()` only when `APP_STATE_CO2_ALARM` or `APP_STATE_PERIPH_FAULT` is entered.
 
+### SR-10: Safety-Isolated IIoT Cloud Telemetry, On-Screen QR Provisioning & Clamped Remote Control (IEC 60730 FFI / H.2.18)
+- **Description**: The ESP RainMaker IIoT subsystem (`main/iiot_rainmaker.c`) and swipeable Screen 2 QR code display (`main/ui_dashboard.c`) shall provide BLE Assisted Claiming, Wi-Fi 6 cloud connectivity, mobile push alerts, and remote parameter access without compromising the `10 ms` supervision loop, `BIST_HD_AUDIT_RAM`, or fail-safe relay actuation.
+- **Implementation**:
+  - Allocates Wi-Fi/LWIP and mbedTLS buffers in 8 MB PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`, `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`).
+  - Offloads all cloud parameter updates and push alerts (`esp_rmaker_raise_alert`) to the RainMaker work queue (`esp_rmaker_work_queue_add_task`).
+  - Enforces read-only relay status (`PROP_FLAG_READ`), conditional alarm unlatch (`app_controller_acknowledge_alarm()`), and hysteresis-clamped threshold updates (`app_controller_set_thresholds()`).
+
 ---
 
-## 6. Complete Traceability Matrix (Iterations 1–5)
+## 6. Complete Traceability Matrix (Iterations 1–6)
 
 | Requirement ID | IEC 60730 Clause | Kconfig Symbol(s) | Source File(s) & Function(s) | Verification Method |
 | :--- | :--- | :--- | :--- | :--- |
@@ -129,4 +137,5 @@ stateDiagram-v2
 | **SR-6** | H.2.16.7 | `CONFIG_CO2_RELAY_GPIO=4` | `main/relay_actuator.c`, `main/app_controller.c`, `main/ui_dashboard.c` | Verify `RELAY: CLOSED (1)` and `IO4 RDBK: OK` on LCD in normal state, and Exercise 3 fault lockout when `GPIO4` is shorted to `GND`. |
 | **SR-7** | H.2.16.7 / H.2.18 | `CONFIG_CO2_I2C_SDA_GPIO=2`, `CONFIG_CO2_I2C_SCL_GPIO=3`, `CONFIG_CO2_SAMPLE_PERIOD_MS=1000`, `CONFIG_CO2_STUCK_SAMPLE_LIMIT=15` | `main/co2_sensor.c` (`co2_sensor_init`, `co2_sensor_service`, `validate_sample_plausibility`) | Verify live `ppm`, `T`, `RH`, `G`, `IAQ`, and `SENS: OK` on LCD and serial monitor. |
 | **SR-8** | H.2.18 | `CONFIG_CO2_WARNING_THRESHOLD_PPM=800`, `CONFIG_CO2_ALARM_THRESHOLD_PPM=1000`, `CONFIG_CO2_HYSTERESIS_PPM=150`, `CONFIG_CO2_BUTTON_GPIO=28` | `main/app_controller.c` (`evaluate_co2_control_logic`, `poll_user_button`, `app_controller_inject_hang_fault`) | Execute Exercise 1 (breathe on sensor -> `CO2 ALARM - TRIP` at `>= 1000 ppm`, relay opens, recovers `<= 850 ppm`) and Exercise 2 (hold `GPIO28` 2.5s -> LP WDT reset). |
-| **SR-9** | FFI / H.2.19.6 | `CONFIG_SPIRAM=y`, `CONFIG_LV_FONT_MONTSERRAT_12=y`, `CONFIG_LV_FONT_MONTSERRAT_28=y` | `main/ui_dashboard.c` (`ui_dashboard_init`, `ui_dashboard_update`) | Verify 240x284 LCD and WS2812 RGB LED update smoothly while `HP:RAM` March-A and `QA/IRQ` latency checks remain green. |
+| **SR-9** | FFI / H.2.19.6 | `CONFIG_SPIRAM=y`, `CONFIG_LV_FONT_MONTSERRAT_12=y`, `CONFIG_LV_FONT_MONTSERRAT_28=y`, `CONFIG_LV_USE_TILEVIEW=y`, `CONFIG_LV_USE_QRCODE=y` | `main/ui_dashboard.c` (`ui_dashboard_init`, `ui_dashboard_update`) | Verify 240x284 LCD 2-screen tileview and WS2812 RGB LED update smoothly while `HP:RAM` March-A and `QA/IRQ` latency checks remain green. |
+| **SR-10** | FFI / H.2.18 | `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`, `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`, `CONFIG_ESP_RMAKER_ASSISTED_CLAIM=y`, `CONFIG_CO2_IIOT_REPORT_PERIOD_SEC=30` | `main/iiot_rainmaker.c`, `main/app_controller.c` (`app_controller_set_thresholds`) | Swipe left on LCD to scan QR code in ESP RainMaker app; verify cloud telemetry, push alerts on CO2 alarm, and safety clamping of remote threshold sliders. |

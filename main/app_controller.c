@@ -74,6 +74,19 @@ const char *lp_link_state_to_str(lp_link_state_t link_state)
     }
 }
 
+const char *iiot_cloud_state_to_str(iiot_cloud_state_t cloud_state)
+{
+    switch (cloud_state) {
+    case IIOT_STATE_INIT:            return "INIT";
+    case IIOT_STATE_PROVISIONING:    return "BLE_PROV";
+    case IIOT_STATE_CLAIMING:        return "CLAIMING";
+    case IIOT_STATE_WIFI_CONNECTING: return "WIFI_WAIT";
+    case IIOT_STATE_CLOUD_CONNECTED: return "CLOUD_OK";
+    case IIOT_STATE_DISCONNECTED:    return "OFFLINE";
+    default:                         return "UNKNOWN";
+    }
+}
+
 static void button_init(void)
 {
     gpio_config_t btn_conf = {
@@ -210,9 +223,14 @@ static void record_hp_audit_telemetry(void)
         s_tel.hp_audit.ram_duration_ms = ram_audit.duration_ms;
     }
 
+#ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
     s_tel.hp_audit.all_audits_pass = s_tel.hp_audit.cpu_pass &&
                                      s_tel.hp_audit.csr_pass &&
                                      s_tel.hp_audit.ram_pass;
+#else
+    s_tel.hp_audit.all_audits_pass = s_tel.hp_audit.cpu_pass &&
+                                     s_tel.hp_audit.csr_pass;
+#endif
     s_tel.hp_audit.qa_and_irq_ok   = (s_tel.lp_link_state == LP_LINK_ACTIVE);
 }
 
@@ -226,6 +244,47 @@ static void emit_checkpoint(void)
 void app_controller_acknowledge_alarm(void)
 {
     s_ack_requested = true;
+}
+
+esp_err_t app_controller_set_thresholds(uint16_t warning_ppm,
+                                        uint16_t alarm_ppm,
+                                        uint16_t *out_warn,
+                                        uint16_t *out_alarm)
+{
+    uint16_t new_warn  = (warning_ppm != 0U) ? warning_ppm : s_tel.warning_threshold_ppm;
+    uint16_t new_alarm = (alarm_ppm   != 0U) ? alarm_ppm   : s_tel.alarm_threshold_ppm;
+    uint16_t hyst      = (uint16_t)CONFIG_CO2_HYSTERESIS_PPM;
+
+    if (new_warn < 450U || new_warn > 4000U ||
+        new_alarm < 600U || new_alarm > 4500U ||
+        new_alarm < (uint16_t)(new_warn + hyst)) {
+        ESP_LOGW(TAG, "Rejected unsafe threshold update (warn=%" PRIu16 " ppm, alarm=%" PRIu16 " ppm, min_gap=%" PRIu16 " ppm)",
+                 new_warn, new_alarm, hyst);
+        if (out_warn != NULL) {
+            *out_warn = s_tel.warning_threshold_ppm;
+        }
+        if (out_alarm != NULL) {
+            *out_alarm = s_tel.alarm_threshold_ppm;
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    s_tel.warning_threshold_ppm  = new_warn;
+    s_tel.alarm_threshold_ppm    = new_alarm;
+    s_tel.recovery_threshold_ppm = (uint16_t)(new_alarm - hyst);
+
+    if (out_warn != NULL) {
+        *out_warn = s_tel.warning_threshold_ppm;
+    }
+    if (out_alarm != NULL) {
+        *out_alarm = s_tel.alarm_threshold_ppm;
+    }
+
+    ESP_LOGI(TAG, "Updated eCO2 thresholds via IIoT: Warning=%" PRIu16 " ppm, Alarm=%" PRIu16 " ppm, Recovery<=%" PRIu16 " ppm",
+             s_tel.warning_threshold_ppm,
+             s_tel.alarm_threshold_ppm,
+             s_tel.recovery_threshold_ppm);
+    return ESP_OK;
 }
 
 void app_controller_inject_hang_fault(void)

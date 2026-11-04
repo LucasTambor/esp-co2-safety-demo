@@ -1,6 +1,6 @@
 # Industrial IEC 60730 Class B CO2 Sensor & Fail-Safe Relay Demo on ESP-SensairShuttle
 
-An end-to-end developer tutorial and reference application demonstrating how to build an **IEC 60730-1 Annex H (Class B)** safety-supervised environmental sensing, fail-safe relay control, and industrial HMI system on the **ESP-SensairShuttle (`ESP32-C5`)** using the official [`espressif/esp-bist`](https://components.espressif.com/components/espressif/esp-bist), [`espressif/bme690`](https://components.espressif.com/components/espressif/bme690), and [`espressif/esp_sensairshuttle`](https://components.espressif.com/components/espressif/esp_sensairshuttle) components from the ESP Component Registry.
+An end-to-end developer tutorial and reference application demonstrating how to build an **IEC 60730-1 Annex H (Class B)** safety-supervised environmental sensing, fail-safe relay control, swipeable 2-screen industrial HMI, and **ESP RainMaker IIoT Cloud** system on the **ESP-SensairShuttle (`ESP32-C5`)** using the official [`espressif/esp-bist`](https://components.espressif.com/components/espressif/esp-bist), [`espressif/bme690`](https://components.espressif.com/components/espressif/bme690), [`espressif/esp_sensairshuttle`](https://components.espressif.com/components/espressif/esp_sensairshuttle), and [`espressif/esp_rainmaker`](https://components.espressif.com/components/espressif/esp_rainmaker) components from the ESP Component Registry.
 
 ---
 
@@ -25,8 +25,13 @@ The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC
    - Evaluates application-level peripheral plausibility (`co2_sensor_service()` and `relay_actuator_verify_readback()`) and calls `bist_hd_checkpoint_reached()` **only** when peripheral checks pass.
    - Reads `LP_STATUS` and HDA audit records purely as **read-only telemetry** (`app_telemetry_t`) for serial logging and HMI display.
 4. **HP-Core Industrial HMI Dashboard (`ui_dashboard` in `main/ui_dashboard.c`) — Non-Interfering Observer**:
-   - Renders live process data, relay contact & readback status, LP<->HP mailbox communication counters, and individual per-test LP/HP BIST status badges on the **1.83" 240x284 ST7789P3 LCD** and **WS2812 RGB LED (`GPIO27`)**.
+   - Renders a **2-screen horizontal `lv_tileview`** on the **1.83" 240x284 ST7789P3 LCD** (with CST816S capacitive touch swiping), **WS2812 RGB LED (`GPIO27`)**, and **I2S PDM Speaker Buzzer**:
+     - **Screen 1 (Main Tile)**: Live eCO2 process data, relay contact & readback status, LP<->HP mailbox communication counters, and individual per-test LP/HP BIST status badges.
+     - **Screen 2 (Slide Left)**: Scannable **ESP RainMaker BLE Provisioning QR Code (`lv_qrcode`)** and live Wi-Fi 6 / Cloud MQTT connection status.
    - Allocates LVGL draw buffers in external **8 MB PSRAM** (`buff_spiram = true`) so SPI DMA never collides with live HP internal SRAM March-A (`BIST_HD_AUDIT_RAM`).
+5. **HP-Core ESP RainMaker IIoT Agent (`iiot_rainmaker` in `main/iiot_rainmaker.c`) — Safety-Clamped Cloud Telemetry & Alerting**:
+   - Connects over **Wi-Fi 6** to the ESP RainMaker mTLS MQTT broker (with Wi-Fi/LWIP and mbedTLS buffers allocated in PSRAM via `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y` and `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`).
+   - Publishes time-series telemetry (`eCO2`, `IAQ`, `Temperature`, `Humidity`, `Relay State`, `BIST Diagnostics`), raises instant mobile push notifications (`esp_rmaker_raise_alert()`) on `WARNING`, `CO2_ALARM`, or `PERIPH_FAULT`, and enforces strict safety boundaries on remote commands (read-only relay state, conditional alarm unlatch, and hysteresis-clamped threshold sliders).
 
 ```mermaid
 flowchart TB
@@ -148,6 +153,7 @@ flowchart LR
 ```text
 esp-co2-safety-demo/
 ├── CMakeLists.txt
+├── partitions.csv
 ├── sdkconfig.defaults
 ├── JOURNAL.md
 ├── REQUIREMENTS.md
@@ -163,6 +169,8 @@ esp-co2-safety-demo/
     ├── co2_sensor.h
     ├── app_controller.c
     ├── app_controller.h
+    ├── iiot_rainmaker.c
+    ├── iiot_rainmaker.h
     ├── ui_dashboard.c
     ├── ui_dashboard.h
     └── ulp/
@@ -172,7 +180,7 @@ esp-co2-safety-demo/
 
 ### 3.3 Pulling Components from the ESP Component Registry (`main/idf_component.yml`)
 
-In `main/idf_component.yml`, all three components (`espressif/esp-bist`, `espressif/bme690`, and `espressif/esp_sensairshuttle`) are fetched directly from `components.espressif.com`:
+In `main/idf_component.yml`, all components (`espressif/esp-bist`, `espressif/bme690`, `espressif/esp_sensairshuttle`, `espressif/esp_rainmaker`, and `espressif/rmaker_app_network`) are fetched directly from `components.espressif.com`:
 
 ```yaml
 dependencies:
@@ -183,6 +191,10 @@ dependencies:
     version: "^1.1.0"
   espressif/esp_sensairshuttle:
     version: "^1.0.0"
+  espressif/esp_rainmaker:
+    version: "^1.17.0"
+  espressif/rmaker_app_network:
+    version: "^1.4.5"
 ```
 
 ### 3.4 Configuring `sdkconfig.defaults`
@@ -309,14 +321,32 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 `main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD, WS2812 RGB LED (`GPIO27`), and I2S PDM Speaker Amplifier (`PA_CTL=GPIO1`, `PDM_P=GPIO7`, `PDM_N=GPIO8`):
 
 - **Freedom From Interference (`[ISS-004]`)**: LVGL draw buffers are allocated in **PSRAM (`buff_spiram = true`)** so SPI LCD DMA transfers never touch the internal SRAM span (`_bist_hp_ram_start`..`_bist_hp_ram_end`) marched by `BIST_HD_AUDIT_RAM`.
-- **240x284 Screen Layout**:
-  1. **Top Status Banner (`y=0..30`)**: Centered color-coded state (`NORMAL - SAFE`, `CO2 WARNING`, `CO2 ALARM - TRIP`, `FAULT: HANG INJ`).
-  2. **Process & eCO2 Card (`y=33..115`)**: Large 28-pt `eCO2 (ppm)` readout, live LP mailbox heartbeat (`*LP:<count>`), `W:800 A:1000 Rec<=850 ppm` setpoints, and live `T`, `RH`, `Gas (kOhm)`, and `IAQ`.
-  3. **Fail-Safe Relay, Buzzer & I/O Card (`y=118..154`)**: `RELAY: CLOSED (1)` (green) vs `RELAY: OPEN (0)` (red) badge + `IO4:OK/ERR`, `BUZ:ON/OFF`, and `SENS:OK/ERR` status.
-  4. **LP<->HP Mailbox Communication Bar (`y=157..197`)**: Live `MBX:ACTIVE | QA/IRQ:OK`, `RX:<count>`, `CKPT:<count>`, and raw `LP_STATUS` hex mask (`M:40000067h`).
-  5. **Granular LP BIST & HP Audit Matrix (`y=200..280`)**:
-     - Six individual LP-Core BIST badges: `LP:REG`, `LP:CSR`, `LP:MAR`, `LP:ABR`, `LP:STK`, `LP:CRC`.
-     - Three HP-Core Host Audit badges with live execution duration: `HP:CPU 0m`, `HP:CSR 0m`, `HP:RAM 10m`.
+- **2-Screen Swipeable LVGL `lv_tileview` Layout (`240x284`)**:
+  - **Screen 1 — Tile `(0, 0)` (Main IEC 60730 Safety Dashboard)**:
+    1. **Top Status Banner (`y=0..30`)**: Centered color-coded state (`NORMAL - SAFE`, `CO2 WARNING`, `CO2 ALARM - TRIP`, `FAULT: HANG INJ`).
+    2. **Process & eCO2 Card (`y=33..115`)**: Large 28-pt `eCO2 (ppm)` readout, live IIoT Cloud / BLE status + LP mailbox heartbeat (`CLOUD_OK` / `BLE_PROV` + `*LP:<count>`), `W:800 A:1000 Rec<=850 ppm` setpoints, and live `T`, `RH`, `Gas (kOhm)`, and `IAQ`.
+    3. **Fail-Safe Relay, Buzzer & I/O Card (`y=118..154`)**: `RELAY: CLOSED (1)` (green) vs `RELAY: OPEN (0)` (red) badge + `IO4:OK/ERR`, `BUZ:ON/OFF`, and `SENS:OK/ERR` status.
+    4. **LP<->HP Mailbox Communication Bar (`y=157..197`)**: Live `MBX:ACTIVE | QA/IRQ:OK`, `RX:<count>`, `CKPT:<count>`, and raw `LP_STATUS` hex mask (`M:40000067h`).
+    5. **Granular LP BIST & HP Audit Matrix (`y=200..280`)**:
+       - Six individual LP-Core BIST badges: `LP:REG`, `LP:CSR`, `LP:MAR`, `LP:ABR`, `LP:STK`, `LP:CRC`.
+       - Three HP-Core Host Audit badges with live execution duration: `HP:CPU 0m`, `HP:CSR 0m`, `HP:RAM 10m`.
+  - **Screen 2 — Tile `(1, 0)` (Slide Left: ESP RainMaker QR Code & Provisioning Status)**:
+    1. **Top Header Banner (`y=0..30`)**: `"ESP RAINMAKER IIoT"` color-coded by cloud state (`BLUE` = BLE Provisioning, `AMBER` = Claiming / Wi-Fi Connecting, `GREEN` = Cloud Connected).
+    2. **Provisioning Status Badge (`y=34..62`)**: Displays `"SCAN QR IN RAINMAKER APP"`, `"ASSISTED CLAIMING..."`, `"CONNECTING TO WIFI 6..."`, or `"CLOUD CONNECTED (mTLS)"`.
+    3. **Centered Scannable QR Code (`y=66..220`)**: High-contrast `lv_qrcode` widget rendering `{"ver":"v1","name":"PROV_xxxxxx","pop":"xxxxxxxx","transport":"ble"}` for instant scanning in the ESP RainMaker iOS/Android mobile app.
+    4. **Device Credentials & Node ID Footer (`y=224..280`)**: Displays `BLE:PROV_xxxxxx | PoP:xxxxxxxx`, `Node:<node_id>`, and `"< Swipe Right"`.
+
+---
+
+### Step 4.6: ESP RainMaker IIoT Cloud & Safety-Clamped Remote Control (`main/iiot_rainmaker.c`)
+
+`main/iiot_rainmaker.c` integrates `espressif/esp_rainmaker` and `espressif/rmaker_app_network`:
+1. **Provisioning & Assisted Claiming**: Uses BLE provisioning (`POP_TYPE_MAC`) and Assisted Claiming (`CONFIG_ESP_RMAKER_ASSISTED_CLAIM=y`). When unprovisioned, `APP_NETWORK_EVENT_QR_DISPLAY` provides the QR payload displayed on Screen 2.
+2. **Non-Blocking Work Queue Reporting**: `iiot_rainmaker_service()` dispatches batched parameter updates (`esp_rmaker_param_update` + `esp_rmaker_report_updated_params`) and mobile push notifications (`esp_rmaker_raise_alert`) via `esp_rmaker_work_queue_add_task()` so the `10 ms` supervision loop never blocks on MQTT/TLS.
+3. **Safety-Clamped Remote Write Policy (`co2_rmaker_write_cb`)**:
+   - `Relay Closed (Normal)` is strictly `PROP_FLAG_READ` (cannot be overridden remotely).
+   - `Acknowledge Alarm` triggers `app_controller_acknowledge_alarm()`, which only unlatches the relay if `eCO2 <= recovery_threshold_ppm`.
+   - `Warning Threshold (ppm)` and `Alarm Threshold (ppm)` sliders are validated by `app_controller_set_thresholds()` to enforce `warning_ppm + 150 <= alarm_ppm`.
 - **WS2812 RGB LED (`GPIO27`)**:
   - `APP_STATE_INIT`: Solid Blue
   - `APP_STATE_NORMAL`: Slow Breathing Green
