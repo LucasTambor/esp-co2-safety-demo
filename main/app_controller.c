@@ -18,6 +18,13 @@
 #include "freertos/task.h"
 #include "bist_hd_agent.h"
 #include "bist_hd_protocol.h"
+#ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
+#include "esp_attr.h"
+#include "soc/soc.h"
+#include "soc/pcr_reg.h"
+#include "modem/reg_base.h"
+#include "modem/modem_syscon_reg.h"
+#endif
 
 #ifndef CONFIG_CO2_WARNING_THRESHOLD_PPM
 #define CONFIG_CO2_WARNING_THRESHOLD_PPM 800
@@ -50,6 +57,104 @@ static bool s_btn_pressed = false;
 static bool s_btn_long_handled = false;
 static int64_t s_btn_press_start_us = 0;
 static bool s_ack_requested = false;
+
+#ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
+/*
+ * Full-Memory HP RAM March-A Hardware DMA Clock-Gating Wrapper ([ISS-023])
+ *
+ * Why this is required for safety-critical full-memory March-A on ESP32-C5:
+ *  - BIST_HD_AUDIT_RAM marches the entire internal SRAM heap (_heap_start to
+ *    ORIGIN(sram_seg) + LENGTH(sram_seg)) with CPU interrupts masked.
+ *  - However, masking CPU interrupts (mstatus.MIE = 0) does NOT pause hardware
+ *    DMA masters (Wi-Fi 6 MAC/BB DMA, BLE Baseband Link-Layer DMA, and AHB GDMA
+ *    for SPI2 LCD / I2S0 Speaker / UHCI / AES / SHA), whose descriptor rings
+ *    and RX/TX buffers reside in internal SRAM (_heap_start.._end).
+ *  - By intercepting bist_ram_test_march_a() via -Wl,--wrap=bist_ram_test_march_a
+ *    and gating the MODEM_SYSCON and PCR GDMA clock-enable bits while leaving
+ *    reset bits untouched, all hardware DMA state machines freeze in place
+ *    during the March-A test and resume transparently once all RAM chunks are
+ *    restored.
+ *  - Saved register values are stored in .dram0.safe_ram (below _heap_start)
+ *    so they are never overwritten while the stack and heap are marched.
+ */
+extern int __real_bist_ram_test_march_a(void);
+
+static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf;
+static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf1;
+static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_fo;
+static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_gdma_conf;
+static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_spi2_clkm;
+static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_i2s_tx_clkm;
+
+/* Mask of MODEM_SYSCON_CLK_CONF_REG DMA-capable clocks to gate during March-A
+ * (Data Dump, Modem Sec ECB/CCM/BAH/APB, Zigbee MAC/APB, ETM).
+ * Note: BIT(30) (CLK_BLE_TIMER_EN) is intentionally kept running so the BLE
+ * sleep/link timer maintains accurate time across the march window. */
+#define BIST_MODEM_CLK_CONF_GATE_MASK  \
+    (MODEM_SYSCON_CLK_DATA_DUMP_EN   | \
+     MODEM_SYSCON_CLK_MODEM_SEC_EN   | \
+     MODEM_SYSCON_CLK_MODEM_SEC_APB_EN | \
+     MODEM_SYSCON_CLK_MODEM_SEC_BAH_EN | \
+     MODEM_SYSCON_CLK_MODEM_SEC_CCM_EN | \
+     MODEM_SYSCON_CLK_MODEM_SEC_ECB_EN | \
+     MODEM_SYSCON_CLK_ZBMAC_EN       | \
+     MODEM_SYSCON_CLK_ZB_APB_EN      | \
+     MODEM_SYSCON_CLK_ETM_EN)
+
+/* Mask of MODEM_SYSCON_CLK_CONF1_REG Wi-Fi 6 & BLE MAC/Baseband DMA clocks */
+#define BIST_MODEM_CLK_CONF1_GATE_MASK \
+    (MODEM_SYSCON_CLK_BTMAC_EN       | \
+     MODEM_SYSCON_CLK_BTBB_EN        | \
+     MODEM_SYSCON_CLK_BT_APB_EN      | \
+     MODEM_SYSCON_CLK_WIFI_APB_EN    | \
+     MODEM_SYSCON_CLK_WIFIMAC_EN     | \
+     0x1FFU) /* All clk_wifibb_* clocks */
+
+IRAM_ATTR int __wrap_bist_ram_test_march_a(void)
+{
+    /* 1. Save current peripheral & modem DMA clock-gate registers in .dram0.safe_ram */
+    s_saved_pcr_gdma_conf   = REG_READ(PCR_GDMA_CONF_REG);
+    s_saved_pcr_spi2_clkm   = REG_READ(PCR_SPI2_CLKM_CONF_REG);
+    s_saved_pcr_i2s_tx_clkm = REG_READ(PCR_I2S_TX_CLKM_CONF_REG);
+    s_saved_modem_clk_fo    = REG_READ(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG);
+    s_saved_modem_clk_conf  = REG_READ(MODEM_SYSCON_CLK_CONF_REG);
+    s_saved_modem_clk_conf1 = REG_READ(MODEM_SYSCON_CLK_CONF1_REG);
+
+    /* 2. Freeze Wi-Fi 6 MAC/BB DMA, BLE MAC/BB DMA, and AHB GDMA clocks */
+    REG_WRITE(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG, 0U);
+    REG_WRITE(MODEM_SYSCON_CLK_CONF1_REG,
+              s_saved_modem_clk_conf1 & ~BIST_MODEM_CLK_CONF1_GATE_MASK);
+    REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,
+              s_saved_modem_clk_conf & ~BIST_MODEM_CLK_CONF_GATE_MASK);
+
+    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm   & ~PCR_SPI2_CLKM_EN);
+    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm & ~PCR_I2S_TX_CLKM_EN);
+    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf   & ~PCR_GDMA_CLK_EN);
+
+    /* Ensure all in-flight AHB/bus transactions drain before touching SRAM */
+    __asm__ volatile("fence iorw, iorw\n"
+                     "nop\n"
+                     "nop\n"
+                     "nop\n"
+                     "nop\n" ::: "memory");
+
+    /* 3. Execute full-memory HP March-A (_heap_start .. sram_seg_end) */
+    int ret = __real_bist_ram_test_march_a();
+
+    /* 4. Memory barrier + restore all peripheral & modem DMA clocks */
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+
+    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf);
+    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm);
+    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm);
+
+    REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,          s_saved_modem_clk_conf);
+    REG_WRITE(MODEM_SYSCON_CLK_CONF1_REG,         s_saved_modem_clk_conf1);
+    REG_WRITE(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG, s_saved_modem_clk_fo);
+
+    return ret;
+}
+#endif /* CONFIG_ESP_BIST_HD_AUDIT_RAM */
 
 const char *app_state_to_str(app_state_t state)
 {

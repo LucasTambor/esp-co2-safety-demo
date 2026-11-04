@@ -279,6 +279,19 @@
   1. Enable `CONFIG_MBEDTLS_HAVE_TIME_DATE=y` in `sdkconfig.defaults` so `esp_rmaker_core` automatically calls `esp_rmaker_time_wait_for_sync()` right after `IP_EVENT_STA_GOT_IP` and before initializing MQTT parameters (and also validates X.509 certificate expiration dates over TLS).
   2. In `rmaker_report_work_fn()` (`main/iiot_rainmaker.c`), check `if (esp_rmaker_time_check())` and call `esp_rmaker_param_update_and_report()` for the time-series parameters (`eCO2`, `IAQ`, `Temperature`) so historical time-series data points are published on every periodic cycle once SNTP is synchronized.
 
+### [ISS-023] Full-Memory `CONFIG_ESP_BIST_HD_AUDIT_RAM=y` Alongside Active Wi-Fi 6, BLE & SPI GDMA via Hardware DMA Clock Gating
+- **Iteration**: Iteration 6
+- **Symptom / Requirement**:
+  - For an IEC 60730 Class B safety-critical product, disabling `CONFIG_ESP_BIST_HD_AUDIT_RAM` or testing only a small subset of HP SRAM is not acceptable: the entire HP DRAM span (`_heap_start` through `ORIGIN(sram_seg) + LENGTH(sram_seg)`) must be tested by `bist_ram_test_march_a()`.
+  - However, when Wi-Fi 6, BLE, SPI2 LCD, and I2S0 Audio are active on `ESP32-C5`, their hardware DMA controllers continuously access descriptor rings and buffers in `_heap_start..sram_seg_end` even when CPU interrupts are masked (`mstatus.MIE = 0`).
+- **Root Cause**:
+  - In `espressif/esp-bist` (`src/bist/host/bist_hd_audits.c`), `BIST_HD_AUDIT_RAM` calls `bist_hd_platform_preempt_lock()` and `bist_hd_platform_irq_lock()`, which only stops the CPU scheduler and CPU ISRs—not hardware bus masters (`MODEM_SYSCON` Wi-Fi/BLE MAC & Baseband DMA and `PCR` AHB GDMA).
+- **Fix / Rule**:
+  1. Intercept `bist_ram_test_march_a()` on the HP core using `-Wl,--wrap=bist_ram_test_march_a` in `main/CMakeLists.txt` and implement `IRAM_ATTR bist_esp_err_t __wrap_bist_ram_test_march_a(void)` in `main/app_controller.c`.
+  2. Store all saved clock-gate register values (`s_saved_modem_clk_conf`, `s_saved_modem_clk_conf1`, `s_saved_modem_clk_fo`, `s_saved_pcr_gdma_conf`, `s_saved_pcr_spi2_clkm`, `s_saved_pcr_i2s_tx_clkm`) in **`.dram0.safe_ram`** (below `_heap_start`) so they are not overwritten when `bist_ram_test_march_a()` marches the stack and heap!
+  3. Gate the `MODEM_SYSCON` Wi-Fi/BLE MAC & Baseband DMA clocks and `PCR_GDMA_CLK_EN` / `PCR_SPI2_CLKM_EN` / `PCR_I2S_TX_CLKM_EN` clocks (without touching any `*_rst_en` reset bits), execute `fence iorw, iorw` + pipeline drain `nop`s, call `__real_bist_ram_test_march_a()`, and restore all clock-gate registers immediately afterward.
+  4. Set `CONFIG_ESP_BIST_HD_AUDIT_RAM=y` and `CONFIG_ESP_BIST_HD_RAM_PARTITION_SIZE=512` (`2 KB` partition, `4 KB` `.dram0.safe_ram` backup buffer) in `sdkconfig.defaults`.
+
 ---
 
 ## 3. Hardware Pinout & Resource Allocation Reference (ESP-SensairShuttle)

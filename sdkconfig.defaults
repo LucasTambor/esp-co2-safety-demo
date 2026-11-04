@@ -89,7 +89,5 @@ CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=25000
 CONFIG_ESP_BIST_HD_AUDIT=y
 CONFIG_ESP_BIST_HD_AUDIT_CPU=y
 CONFIG_ESP_BIST_HD_AUDIT_CSR=y
-# Note: BIST_HD_AUDIT_RAM marches the entire internal DRAM heap (_heap_start.._end)
-# with CPU interrupts masked, which corrupts active Wi-Fi 6 / BLE / GDMA controller
-# descriptors in internal SRAM. LP SRAM March-X/A + Abraham remain active.
-CONFIG_ESP_BIST_HD_AUDIT_RAM=n
+CONFIG_ESP_BIST_HD_AUDIT_RAM=y
+CONFIG_ESP_BIST_HD_RAM_PARTITION_SIZE=512
