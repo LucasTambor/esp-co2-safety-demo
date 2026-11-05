@@ -9,7 +9,9 @@
 #include <string.h>
 #include <inttypes.h>
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "i2c_bus.h"
@@ -36,8 +38,15 @@
 #endif
 
 #define SHUTTLE_I2C_FREQ_HZ          100000U
+/* At CONFIG_FREERTOS_HZ=100 (10 ms/tick), pdMS_TO_TICKS(15) is only 1 tick
+ * (which can expire in <0.1 ms if called near a tick boundary or when preempted
+ * for 10 ms by BIST_HD_AUDIT_RAM). Use 60 ms (6 ticks) so normal multi-byte
+ * transfers never hit a false 1-tick software timeout in s_i2c_send_commands(). */
+#define BME690_I2C_TIMEOUT_MS        60
+#define BME690_MAX_WRITE_LEN         32U
 #define BME690_HEATER_TEMP_C         320U
 #define BME690_HEATER_DUR_MS         100U
+#define BME690_MAX_CONSEC_READ_ERRS  3U
 
 /* Number of initial cold-start heater pulses discarded before seeding the
  * clean-air MOX resistance baseline (prevents the unheated ~2.5 MOhm first
@@ -55,6 +64,14 @@
 #define PLAUSIBLE_GAS_MIN_OHM        (500.0f)
 #define PLAUSIBLE_GAS_MAX_OHM        (50000000.0f)
 
+/* Downward MOX clean-air baseline drift floor ([PROD-GAP-2] / SR-14,
+ * IEC 60730-1 Table H.1 Component 7.2.2 / Clause H.2.18.13):
+ * Prevents slow multi-hour CO2 accumulation from being adapted away by
+ * clamping downward ambient tracking at >= 78% of the clean-air reference seed
+ * (above the 0.72 Warning and 0.60 Alarm conductance ratios) and >= 15 kOhm. */
+#define BME690_BASELINE_MIN_FRACTION (0.78f)
+#define BME690_BASELINE_ABS_MIN_OHM  (15000.0f)
+
 static const char *TAG = "co2_sensor";
 
 typedef enum {
@@ -63,6 +80,8 @@ typedef enum {
 } meas_phase_t;
 
 static i2c_bus_handle_t s_i2c_bus = NULL;
+static i2c_master_bus_handle_t s_i2c_master_bus = NULL;
+static i2c_master_dev_handle_t s_bme_i2c_dev = NULL;
 static struct bme69x_dev s_bme = {0};
 static struct bme69x_conf s_conf = {0};
 static struct bme69x_heatr_conf s_heatr_conf = {0};
@@ -79,6 +98,8 @@ static float s_prev_hum_rh = 0.0f;
 static float s_prev_pres_hpa = 0.0f;
 static float s_prev_gas_ohm = 0.0f;
 static float s_ref_hum_rh = 50.0f;
+static float s_initial_clean_baseline_ohm = 0.0f;
+static uint8_t s_consec_read_errs = 0U;
 
 static esp_err_t configure_shuttle_interface_pins(void)
 {
@@ -112,6 +133,66 @@ static esp_err_t configure_shuttle_interface_pins(void)
     return ESP_OK;
 }
 
+/*
+ * Bounded-timeout I2C Master callbacks with automatic 9-clock SCL bus reset
+ * recovery (IEC 60730-1 Table H.1 Component 5 & 6.3 / Clauses H.2.18.2.2 &
+ * H.2.18.10.4, [PROD-GAP-1] / SR-12).
+ *
+ * Replaces espressif/i2c_bus's unbounded portMAX_DELAY mutex wait so a glitched
+ * slave (e.g. CST816S touch controller on the shared I2C_NUM_0 bus) can never
+ * block the supervised safety loop indefinitely.
+ */
+static BME69X_INTF_RET_TYPE bme690_i2c_read_bounded(uint8_t reg_addr, uint8_t *reg_data,
+                                                    uint32_t len, void *intf_ptr)
+{
+    (void)intf_ptr;
+    if (s_bme_i2c_dev == NULL || reg_data == NULL || len == 0U) {
+        return BME69X_E_COM_FAIL;
+    }
+
+    esp_err_t err = i2c_master_transmit_receive(s_bme_i2c_dev,
+                                                &reg_addr, 1U,
+                                                reg_data, (size_t)len,
+                                                BME690_I2C_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        /* Retry once after a brief settle; note that s_i2c_transaction_start()
+         * in esp_driver_i2c already resets the I2C FSM if status == I2C_STATUS_TIMEOUT
+         * while holding bus_lock_mux, so we never call i2c_master_bus_reset() unlocked. */
+        esp_rom_delay_us(1000U);
+        err = i2c_master_transmit_receive(s_bme_i2c_dev,
+                                          &reg_addr, 1U,
+                                          reg_data, (size_t)len,
+                                          BME690_I2C_TIMEOUT_MS);
+    }
+
+    return (err == ESP_OK) ? BME69X_INTF_RET_SUCCESS : BME69X_E_COM_FAIL;
+}
+
+static BME69X_INTF_RET_TYPE bme690_i2c_write_bounded(uint8_t reg_addr, const uint8_t *reg_data,
+                                                     uint32_t len, void *intf_ptr)
+{
+    (void)intf_ptr;
+    if (s_bme_i2c_dev == NULL || reg_data == NULL || len == 0U || len > BME690_MAX_WRITE_LEN) {
+        return BME69X_E_COM_FAIL;
+    }
+
+    uint8_t tx_buf[1U + BME690_MAX_WRITE_LEN];
+    tx_buf[0] = reg_addr;
+    memcpy(&tx_buf[1], reg_data, (size_t)len);
+
+    esp_err_t err = i2c_master_transmit(s_bme_i2c_dev,
+                                        tx_buf, (size_t)(len + 1U),
+                                        BME690_I2C_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        esp_rom_delay_us(1000U);
+        err = i2c_master_transmit(s_bme_i2c_dev,
+                                  tx_buf, (size_t)(len + 1U),
+                                  BME690_I2C_TIMEOUT_MS);
+    }
+
+    return (err == ESP_OK) ? BME69X_INTF_RET_SUCCESS : BME69X_E_COM_FAIL;
+}
+
 static void compute_eco2_and_iaq(float temp_c, float hum_rh, float gas_ohm,
                                  float *baseline_inout, uint16_t *eco2_out, uint16_t *iaq_out)
 {
@@ -129,9 +210,13 @@ static void compute_eco2_and_iaq(float temp_c, float hum_rh, float gas_ohm,
      */
     if (*baseline_inout <= 1.0f) {
         *baseline_inout = gas_ohm;
+        s_initial_clean_baseline_ohm = gas_ohm;
         s_ref_hum_rh = hum_rh;
     } else if (gas_ohm >= *baseline_inout) {
         *baseline_inout = (*baseline_inout * 0.75f) + (gas_ohm * 0.25f);
+        if (*baseline_inout > s_initial_clean_baseline_ohm) {
+            s_initial_clean_baseline_ohm = *baseline_inout;
+        }
         s_ref_hum_rh = (s_ref_hum_rh * 0.90f) + (hum_rh * 0.10f);
     } else {
         float raw_ratio = gas_ohm / *baseline_inout;
@@ -142,6 +227,15 @@ static void compute_eco2_and_iaq(float temp_c, float hum_rh, float gas_ohm,
         } else {
             /* Sharp drop (breath / gas event): hold baseline steady (very slow decay) */
             *baseline_inout = (*baseline_inout * 0.998f) + (gas_ohm * 0.002f);
+        }
+
+        /* Enforce hard downward drift floor ([PROD-GAP-2] / SR-14, H.2.18.13) */
+        float min_allowed_baseline = s_initial_clean_baseline_ohm * BME690_BASELINE_MIN_FRACTION;
+        if (min_allowed_baseline < BME690_BASELINE_ABS_MIN_OHM) {
+            min_allowed_baseline = BME690_BASELINE_ABS_MIN_OHM;
+        }
+        if (*baseline_inout < min_allowed_baseline) {
+            *baseline_inout = min_allowed_baseline;
         }
     }
 
@@ -275,19 +369,40 @@ esp_err_t co2_sensor_init(void)
     }
 
     bme69x_set_i2c_bus_handle(s_i2c_bus);
+    s_i2c_master_bus = i2c_bus_get_internal_bus_handle(s_i2c_bus);
 
     /* Probe primary address 0x76 first (BM_SDO = LOW), fallback to 0x77 */
     const uint8_t candidate_addrs[2] = { BME69X_I2C_ADDR_LOW, BME69X_I2C_ADDR_HIGH };
     int8_t rslt = BME69X_E_DEV_NOT_FOUND;
 
     for (size_t i = 0; i < 2; i++) {
-        bme69x_set_i2c_address(candidate_addrs[i]);
-        if (bme69x_interface_init(&s_bme, BME69X_I2C_INTF) == BME69X_OK) {
-            rslt = bme69x_init(&s_bme);
-            if (rslt == BME69X_OK) {
-                s_state.i2c_addr = candidate_addrs[i];
-                break;
+        if (s_bme_i2c_dev != NULL) {
+            (void)i2c_master_bus_rm_device(s_bme_i2c_dev);
+            s_bme_i2c_dev = NULL;
+        }
+
+        if (s_i2c_master_bus != NULL) {
+            const i2c_device_config_t dev_cfg = {
+                .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+                .device_address  = candidate_addrs[i],
+                .scl_speed_hz    = SHUTTLE_I2C_FREQ_HZ,
+            };
+            if (i2c_master_bus_add_device(s_i2c_master_bus, &dev_cfg, &s_bme_i2c_dev) != ESP_OK) {
+                continue;
             }
+        }
+
+        s_state.i2c_addr = candidate_addrs[i];
+        s_bme.intf       = BME69X_I2C_INTF;
+        s_bme.read       = bme690_i2c_read_bounded;
+        s_bme.write      = bme690_i2c_write_bounded;
+        s_bme.delay_us   = bme69x_delay_us;
+        s_bme.intf_ptr   = &s_state.i2c_addr;
+        s_bme.amb_temp   = 25;
+
+        rslt = bme69x_init(&s_bme);
+        if (rslt == BME69X_OK) {
+            break;
         }
     }
 
@@ -388,11 +503,25 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
             s_phase = MEAS_PHASE_IDLE;
 
             if (rslt != BME69X_OK || n_fields == 0 || (data.status & BME69X_NEW_DATA_MSK) == 0) {
-                s_state.fault_mask = CO2_SENSOR_FAULT_I2C_COMM;
-                s_state.plausible  = false;
-                ESP_LOGE(TAG, "Failed to read BME690 sample (rslt=%d, n_fields=%u, status=0x%02x)",
-                         (int)rslt, (unsigned)n_fields, data.status);
+                s_consec_read_errs++;
+                /* Re-apply oversampling & heater config and re-trigger forced measurement
+                 * in case a shared I2C0 bus reset (CST816S touch) interrupted CTRL_MEAS */
+                (void)bme69x_set_conf(&s_conf, &s_bme);
+                (void)bme69x_set_heatr_conf(BME69X_FORCED_MODE, &s_heatr_conf, &s_bme);
+                (void)trigger_forced_measurement(now_us);
+
+                if (s_consec_read_errs >= BME690_MAX_CONSEC_READ_ERRS) {
+                    s_state.fault_mask = CO2_SENSOR_FAULT_I2C_COMM;
+                    s_state.plausible  = false;
+                    ESP_LOGE(TAG, "Persistent BME690 read failure (%u consecutive, rslt=%d, n_fields=%u, status=0x%02x)",
+                             (unsigned)s_consec_read_errs, (int)rslt, (unsigned)n_fields, data.status);
+                } else {
+                    ESP_LOGW(TAG, "Transient BME690 read miss (%u/%u, rslt=%d, status=0x%02x) after shared I2C0 recovery -> re-triggered",
+                             (unsigned)s_consec_read_errs, (unsigned)BME690_MAX_CONSEC_READ_ERRS,
+                             (int)rslt, data.status);
+                }
             } else {
+                s_consec_read_errs = 0U;
                 s_state.raw_status = data.status;
                 s_state.temperature_c = data.temperature;
                 s_state.humidity_rh   = data.humidity;
