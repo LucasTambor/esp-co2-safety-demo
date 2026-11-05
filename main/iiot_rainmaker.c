@@ -37,10 +37,15 @@
 
 static const char *TAG = "iiot_rmaker";
 
-/* RainMaker Device & Parameter Names */
+/* RainMaker Device & Parameter Names
+ * IMPORTANT: ESP-IDF NVS limits namespace and key names to <= 15 characters
+ * (NVS_KEY_NAME_MAX_SIZE - 1 = 15). Because esp_rmaker_param_store_value() uses
+ * the device name as the NVS namespace and the parameter name as the NVS key for
+ * PROP_FLAG_PERSIST parameters, RMAKER_DEVICE_NAME and all persisted parameter
+ * names MUST be <= 15 characters! */
 #define RMAKER_NODE_NAME        "ESP-CO2-Safety-Node"
 #define RMAKER_NODE_TYPE        "IEC60730-ClassB-IIoT"
-#define RMAKER_DEVICE_NAME      "CO2 Safety Monitor"
+#define RMAKER_DEVICE_NAME      "CO2 Monitor"
 
 #define PARAM_SAFETY_STATE      "Safety State"
 #define PARAM_ECO2_PPM          "eCO2 (ppm)"
@@ -50,8 +55,8 @@ static const char *TAG = "iiot_rmaker";
 #define PARAM_RELAY_ENERGIZED   "Relay Closed (Normal)"
 #define PARAM_BIST_DIAG         "BIST Diagnostics"
 #define PARAM_ACK_ALARM         "Acknowledge Alarm"
-#define PARAM_WARN_THRESH       "Warning Threshold (ppm)"
-#define PARAM_ALARM_THRESH      "Alarm Threshold (ppm)"
+#define PARAM_WARN_THRESH       "Warn (ppm)"
+#define PARAM_ALARM_THRESH      "Alarm (ppm)"
 
 /* Background RainMaker + Network Startup Task Configuration:
  * Runs at low priority (2) below the supervised control loop (priority 10)
@@ -323,6 +328,24 @@ static esp_err_t co2_rmaker_bulk_write_cb(const esp_rmaker_device_t *device,
     }
 
     if (thresh_updated) {
+        /* During boot NVS restoration (ESP_RMAKER_REQ_SRC_INIT), esp_rmaker_device_add_param()
+         * restores one parameter at a time; wait until both threshold parameters have been
+         * created and pass both current RainMaker values together so both higher (e.g. 900/1200)
+         * and lower (e.g. 600/800) persisted threshold pairs pass the hysteresis check. */
+        if (ctx != NULL && ctx->src == ESP_RMAKER_REQ_SRC_INIT) {
+            if (s_param_warn_thresh == NULL || s_param_alarm_thresh == NULL) {
+                return ESP_OK;
+            }
+            esp_rmaker_param_val_t *w_val = esp_rmaker_param_get_val(s_param_warn_thresh);
+            esp_rmaker_param_val_t *a_val = esp_rmaker_param_get_val(s_param_alarm_thresh);
+            if (w_val != NULL && w_val->val.i > 0) {
+                req_warn = (uint16_t)w_val->val.i;
+            }
+            if (a_val != NULL && a_val->val.i > 0) {
+                req_alarm = (uint16_t)a_val->val.i;
+            }
+        }
+
         uint16_t active_warn = 0U;
         uint16_t active_alarm = 0U;
         (void)app_controller_set_thresholds(req_warn, req_alarm, &active_warn, &active_alarm);
@@ -563,14 +586,6 @@ static void rmaker_init_and_net_start_task(void *arg)
     esp_rmaker_param_add_ui_type(s_param_ack_alarm, ESP_RMAKER_UI_TOGGLE);
     esp_rmaker_device_add_param(s_co2_device, s_param_ack_alarm);
 
-    s_param_warn_thresh = esp_rmaker_param_create(PARAM_WARN_THRESH, NULL,
-                                                  esp_rmaker_int(CONFIG_CO2_WARNING_THRESHOLD_PPM),
-                                                  PROP_FLAG_READ | PROP_FLAG_WRITE | PROP_FLAG_PERSIST);
-    esp_rmaker_param_add_ui_type(s_param_warn_thresh, ESP_RMAKER_UI_SLIDER);
-    esp_rmaker_param_add_bounds(s_param_warn_thresh,
-                                esp_rmaker_int(500), esp_rmaker_int(4000), esp_rmaker_int(50));
-    esp_rmaker_device_add_param(s_co2_device, s_param_warn_thresh);
-
     s_param_alarm_thresh = esp_rmaker_param_create(PARAM_ALARM_THRESH, NULL,
                                                    esp_rmaker_int(CONFIG_CO2_ALARM_THRESHOLD_PPM),
                                                    PROP_FLAG_READ | PROP_FLAG_WRITE | PROP_FLAG_PERSIST);
@@ -578,6 +593,14 @@ static void rmaker_init_and_net_start_task(void *arg)
     esp_rmaker_param_add_bounds(s_param_alarm_thresh,
                                 esp_rmaker_int(650), esp_rmaker_int(4500), esp_rmaker_int(50));
     esp_rmaker_device_add_param(s_co2_device, s_param_alarm_thresh);
+
+    s_param_warn_thresh = esp_rmaker_param_create(PARAM_WARN_THRESH, NULL,
+                                                  esp_rmaker_int(CONFIG_CO2_WARNING_THRESHOLD_PPM),
+                                                  PROP_FLAG_READ | PROP_FLAG_WRITE | PROP_FLAG_PERSIST);
+    esp_rmaker_param_add_ui_type(s_param_warn_thresh, ESP_RMAKER_UI_SLIDER);
+    esp_rmaker_param_add_bounds(s_param_warn_thresh,
+                                esp_rmaker_int(500), esp_rmaker_int(4000), esp_rmaker_int(50));
+    esp_rmaker_device_add_param(s_co2_device, s_param_warn_thresh);
 
     ESP_ERROR_CHECK(esp_rmaker_node_add_device(node, s_co2_device));
 
