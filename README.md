@@ -75,8 +75,9 @@ flowchart TB
 | **HP CPU & CSRs** | — | `BIST_HD_AUDIT_CPU` & `BIST_HD_AUDIT_CSR` (executed by HDA) | LP Companion | H.2.16.5 |
 | **HP Internal SRAM** | — | Live HP DRAM `BIST_HD_AUDIT_RAM` (`March A` executed by HDA) | LP Companion | H.2.19.6 |
 | **HP Liveness & Timing** | `AGENT_READY` (`0xCAFECAFE`) Handshake | Keyed Q&A Challenge, IRQ Latency (`<= 5 ms`), Monotonic Checkpoints | LP Companion | H.2.18.10.4 |
-| **Digital I/O (`GPIO4`)** | `relay_actuator_self_test()` (Stuck-High Check) | `relay_actuator_verify_readback()` (`GPIO_MODE_INPUT_OUTPUT` Pad Readback) | `app_controller` (withholds ckpt on fault) | H.2.16.7 |
-| **BME690 Sensor (`I2C`)** | `co2_sensor_init()` (`chip_id == 0x61`) | `co2_sensor_service()` (Heater Stability, Physical Range, Stuck-Sample Check) | `app_controller` (withholds ckpt on fault) | H.2.16.7 / H.2.18 |
+| **Digital I/O (`GPIO4`, `GPIO1`)** | `relay_actuator_self_test()` (Stuck-High Check) | `relay_actuator_verify_readback()` (`GPIO_MODE_INPUT_OUTPUT` Pad Readback + `15 us` Dark-Pulse Stuck-High Test + `PA_CTL` `GPIO1` Readback) | `app_controller` (withholds ckpt on fault) | H.2.16.7 / H.2.18.12 |
+| **BME690 Sensor (`I2C`)** | `co2_sensor_init()` (`chip_id == 0x61`, `60 ms` bounded I2C) | `co2_sensor_service()` (Heater Stability, Physical Range, Stuck-Sample, `>= 78%` Clean-Air Baseline Floor, Bounded `60 ms` I2C + Retry) | `app_controller` (withholds ckpt on fault) | H.2.18.2.2 / H.2.18.13 |
+| **Safety Data (`.dram0.bss`)** | `sync_safety_shadow()` (Complementary `~val` Init) | `verify_safety_shadow_integrity()` (Bitwise-Inverted Shadow Comparison of State, Fault Mask & Thresholds Every Cycle) | `app_controller` (withholds ckpt on fault) | H.2.19.4.2 / H.2.18.15 |
 
 ---
 

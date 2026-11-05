@@ -123,20 +123,20 @@ flowchart TB
 - **Current Product Implementation**:
   - Relies on ESP32-C5 hardware brownout detector (`CONFIG_ESP_BROWNOUT_DET=y`, default `~2.43 V` trip threshold).
   - However, a 3.3 V relay coil or the `BME690` `320 C` MOX heater requires `VCC_3V3 >= 3.0 V` for accurate gas heating and reliable relay pull-in. Between `2.45 V` and `2.95 V`, the MCU continues running above the hardware brownout reset threshold while the `BME690` heater under-heats or the relay coil drops out.
-- **Required Product Remediation**:
-  - Monitor the on-board `AUDIO_3V3 / 2` reference divider on `GPIO6` (`ADC1_CH5`) using `adc_oneshot` to verify that `VCC_3V3` stays within `[3000 mV .. 3500 mV]`, de-energizing the relay and withholding checkpoints if the 3.3 V rail sags below `3.00 V`.
+- **Required Product Remediation (`HARDWARE_IMPROVEMENTS.md` `HW-IMP-1`)**:
+  - On `SCH-ESP-SensairShuttle-MainBoard-V1_0`, `GPIO6` (`ADC1_CH5`) is wired to `OPA_OUT` of the `LMV321` microphone pre-amp (`R5=56k` / `R9=8.2k` on `AUDIO_3V3`), making it unsuitable as a supply rail monitor. For V1.1 hardware (`HW-IMP-1`), add a dedicated `100k/100k` precision divider directly on `VCC_3V3` to an unused `ADC1` channel plus an external hardware window voltage supervisor IC on `ESP_EN`.
 
 ---
 
-## 3. Summary Checklist of Product-Owned Remediations
+## 3. Summary Checklist of Product-Owned Remediations (`PROD-GAP-1` .. `PROD-GAP-8`)
 
-| Product Gap ID | Priority | Target File(s) / Hardware | Action Required for Product Certification |
-| :--- | :---: | :--- | :--- |
-| **`PROD-GAP-1`** | **CRITICAL** | `main/co2_sensor.c`, `main/ui_dashboard.c` | Replace unbounded `i2c_bus` `portMAX_DELAY` mutex with bounded timeout + 9-clock SCL bus recovery (`i2c_master_bus_reset()`), and isolate QM touch errors from the BME690 safety loop. |
-| **`PROD-GAP-2`** | **HIGH** | `main/co2_sensor.c` | Cap downward `gas_baseline_ohm` drift (`<= 5%` / 24h) and enforce an absolute minimum clean-air resistance floor so gradual CO2 buildup cannot be adapted away. |
-| **`PROD-GAP-3`** | **HIGH** | `main/relay_actuator.c` + External Relay | Wire a forcibly guided relay's NC auxiliary mirror contact to `EXT_IO2` to verify physical contact opening on every trip. |
-| **`PROD-GAP-4`** | **MEDIUM** | `main/relay_actuator.c` | Add a periodic `15 us` dark-pulse readback test (`HIGH -> LOW -> read 0 -> HIGH`) on `GPIO4` while energized to detect post-boot shorts to `3.3V`. |
-| **`PROD-GAP-5`** | **MEDIUM** | `sdkconfig.defaults` + Hardware | Tighten runtime checkpoint window after Wi-Fi/BLE init completes, and optionally add an LP_IO hardware AND-gate on the relay driver. |
-| **`PROD-GAP-6`** | **LOW** | `main/ui_dashboard.c` | Add `GPIO_MODE_INPUT_OUTPUT` readback verification on `GPIO1` (`PA_CTL`) when the audible buzzer is active. |
-| **`PROD-GAP-7`** | **HIGH** | `main/app_controller.c` | Protect `s_tel` thresholds and state with inverted shadow copies (`val` / `~val`) or CRC-32 checked on every `app_controller_step()`. |
-| **`PROD-GAP-8`** | **MEDIUM** | `main/app_controller.c` (`ADC1_CH5`) | Monitor the 3.3 V regulated rail (`VCC_3V3` via `GPIO6` `ADC1_CH5`) against brownout/sag (`< 3.0 V`) before trusting BME690 heater stability. |
+| Product Gap ID | Priority | Status on V1.0 Dev Board | Target File(s) / Hardware | Remediation & Hardware Dependency |
+| :--- | :---: | :---: | :--- | :--- |
+| **`PROD-GAP-1`** | **CRITICAL** | **RESOLVED IN FIRMWARE** (`SR-12`) | `main/co2_sensor.c` | Replaced unbounded `i2c_bus` `portMAX_DELAY` mutex calls with direct `60 ms` bounded-timeout `i2c_master_transmit_receive(..., 60)` callbacks (`bme690_i2c_read_bounded` / `bme690_i2c_write_bounded`) and automatic retry on transient bus contention; physical bus split documented in `HARDWARE_IMPROVEMENTS.md` (`HW-IMP-5`). |
+| **`PROD-GAP-2`** | **HIGH** | **RESOLVED IN FIRMWARE** (`SR-14`) | `main/co2_sensor.c` | Tracked `s_initial_clean_baseline_ohm` and enforced a hard downward baseline drift floor (`>= 78%` of initial clean-air seed and `>= 15 kOhm` absolute floor) in `compute_eco2_and_iaq()`; dual-channel NDIR CO2 sensor header documented in `HARDWARE_IMPROVEMENTS.md` (`HW-IMP-6`). |
+| **`PROD-GAP-3`** | **HIGH** | **HARDWARE BLOCKED ON V1.0** (`HW-IMP-4`) | `HARDWARE_IMPROVEMENTS.md` (`HW-IMP-4`) | Requires an external IEC 61810-3 forcibly guided relay and a second usable GPIO on `CN4` (on V1.0, `CN4` Pin 1 `EXT_IO2` / `GPIO5` is hardwired to `PWR_CTRL` `BSP_LCD_EN`). Deferred to V1.1 hardware (`HW-IMP-4`). |
+| **`PROD-GAP-4`** | **MEDIUM** | **RESOLVED IN FIRMWARE** (`SR-13`) | `main/relay_actuator.c`, `main/Kconfig.projbuild` | Implemented periodic `15 us` dark-pulse stuck-high diagnostic (`relay_actuator_run_dark_pulse_test()` every `CONFIG_CO2_RELAY_DARK_PULSE_PERIOD_SEC=30` s while `GPIO4` is HIGH) to detect post-boot shorts between `GPIO4` and `3.3V VDD` directly on the MCU pad. |
+| **`PROD-GAP-5`** | **MEDIUM** | **HARDWARE BLOCKED ON V1.0** (`HW-IMP-3`) | `HARDWARE_IMPROVEMENTS.md` (`HW-IMP-3`) | Requires a hardware AND-gate on the relay driver stage combining HP `GPIO4` and an LP-core `LP_IO` enable pin (`HW-IMP-3`); `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=40` (`~1.0 s`) is retained on V1.0 to accommodate ESP-IDF's `~550 ms` priority-23 `esp_wifi_start()` RF calibration burst. |
+| **`PROD-GAP-6`** | **LOW** | **RESOLVED IN FIRMWARE** (`SR-13`) | `main/ui_dashboard.c` | Configured `BSP_SPEAKER_EN` (`PA_CTL = GPIO1`) once via `gpio_set_direction(BSP_SPEAKER_EN, GPIO_MODE_INPUT_OUTPUT)` after `bsp_audio_codec_speaker_init()` and added physical pad readback verification in `buzzer_audio_task()`. |
+| **`PROD-GAP-7`** | **HIGH** | **RESOLVED IN FIRMWARE** (`SR-11`) | `main/app_controller.c`/`.h`, `main/relay_actuator.c` | Added `app_safety_shadow_t` holding bitwise complements (`~val`) of `s_tel.state`, `s_tel.app_fault_mask`, and CO2 thresholds in `.dram0.bss` (plus `s_commanded_shadow` in `relay_actuator.c`), verified on every `app_controller_step()` cycle (`APP_FAULT_DATA_CORRUPTION`). |
+| **`PROD-GAP-8`** | **MEDIUM** | **HARDWARE BLOCKED ON V1.0** (`HW-IMP-1`, `HW-IMP-2`) | `HARDWARE_IMPROVEMENTS.md` (`HW-IMP-1`, `HW-IMP-2`) | On V1.0 (`SCH-ESP-SensairShuttle-MainBoard-V1_0`), `GPIO6` (`ADC1_CH5`) is wired to `OPA_OUT` of the `LMV321` microphone pre-amp (`U1`) rather than a clean `VCC_3V3` divider. Deferred to V1.1 hardware (`HW-IMP-1` / `HW-IMP-2`). |

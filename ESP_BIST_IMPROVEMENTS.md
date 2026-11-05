@@ -97,6 +97,9 @@ In `src/bist/host/idf/bist_hd_platform_idf.c`:
 #if defined(CONFIG_ESP_BIST_HD_AUDIT_RAM) && (defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6))
 #include "soc/soc.h"
 #include "soc/pcr_reg.h"
+#include "soc/spi_reg.h"
+#include "soc/sha_reg.h"
+#include "soc/aes_reg.h"
 #include "modem/reg_base.h"
 #include "modem/modem_syscon_reg.h"
 
@@ -128,6 +131,24 @@ static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr
 
 IRAM_ATTR void bist_hd_platform_dma_quiesce(void)
 {
+    /* Wait (< 1 ms) for any in-flight burst DMA transaction (SPI2 LCD, SHA-DMA,
+     * or AES-DMA) to finish before gating GDMA/SPI2 clocks. Check PCR_*_CLK_EN
+     * before reading peripheral status registers so an unclocked peripheral is
+     * never read on the APB bus. */
+    uint32_t hw_wait_guard = 250000U;
+    while (--hw_wait_guard > 0U) {
+        bool spi_busy = ((REG_READ(PCR_SPI2_CONF_REG) & PCR_SPI2_CLK_EN) != 0U) &&
+                        ((REG_READ(SPI_CMD_REG(2)) & SPI_USR) != 0U);
+        bool sha_busy = ((REG_READ(PCR_SHA_CONF_REG) & PCR_SHA_CLK_EN) != 0U) &&
+                        (REG_READ(SHA_BUSY_REG) != 0U);
+        bool aes_busy = ((REG_READ(PCR_AES_CONF_REG) & PCR_AES_CLK_EN) != 0U) &&
+                        ((REG_READ(AES_STATE_REG) & AES_STATE) == 1U);
+        if (!spi_busy && !sha_busy && !aes_busy) {
+            break;
+        }
+        __asm__ volatile("nop");
+    }
+
     s_saved_pcr_gdma_conf   = REG_READ(PCR_GDMA_CONF_REG);
     s_saved_pcr_spi2_clkm   = REG_READ(PCR_SPI2_CLKM_CONF_REG);
     s_saved_pcr_i2s_tx_clkm = REG_READ(PCR_I2S_TX_CLKM_CONF_REG);
