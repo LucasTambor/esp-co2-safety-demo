@@ -103,41 +103,25 @@ static app_state_t s_last_reported_state = APP_STATE_INIT;
 static bool s_last_reported_latch = false;
 static int64_t s_last_report_time_us = 0;
 
-static void parse_qr_json_fields(const char *qr_json, char *out_name, size_t name_len,
-                                 char *out_pop, size_t pop_len)
+static void populate_provisioning_qr_info(const char *node_id)
 {
-    if (qr_json == NULL) {
-        return;
+    char *svc_name = app_network_get_device_service_name();
+    char *pop_str  = app_network_get_device_pop(POP_TYPE_MAC);
+
+    if (node_id != NULL) {
+        snprintf(s_iiot_info.node_id, sizeof(s_iiot_info.node_id), "%s", node_id);
     }
-    const char *name_key = "\"name\":\"";
-    const char *p = strstr(qr_json, name_key);
-    if (p != NULL && out_name != NULL && name_len > 0) {
-        p += strlen(name_key);
-        const char *end = strchr(p, '"');
-        if (end != NULL) {
-            size_t len = (size_t)(end - p);
-            if (len >= name_len) {
-                len = name_len - 1U;
-            }
-            memcpy(out_name, p, len);
-            out_name[len] = '\0';
-        }
+    if (svc_name != NULL && pop_str != NULL) {
+        snprintf(s_iiot_info.service_name, sizeof(s_iiot_info.service_name), "%s", svc_name);
+        snprintf(s_iiot_info.pop, sizeof(s_iiot_info.pop), "%s", pop_str);
+        snprintf(s_iiot_info.qr_payload, sizeof(s_iiot_info.qr_payload),
+                 "{\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\",\"transport\":\"ble\"}",
+                 s_iiot_info.service_name, s_iiot_info.pop);
+        s_iiot_info.qr_valid = true;
     }
 
-    const char *pop_key = "\"pop\":\"";
-    p = strstr(qr_json, pop_key);
-    if (p != NULL && out_pop != NULL && pop_len > 0) {
-        p += strlen(pop_key);
-        const char *end = strchr(p, '"');
-        if (end != NULL) {
-            size_t len = (size_t)(end - p);
-            if (len >= pop_len) {
-                len = pop_len - 1U;
-            }
-            memcpy(out_pop, p, len);
-            out_pop[len] = '\0';
-        }
-    }
+    free(svc_name);
+    free(pop_str);
 }
 
 /*
@@ -160,9 +144,6 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
             if (event_data != NULL) {
                 snprintf(s_iiot_info.qr_payload, sizeof(s_iiot_info.qr_payload),
                          "%s", (const char *)event_data);
-                parse_qr_json_fields(s_iiot_info.qr_payload,
-                                     s_iiot_info.service_name, sizeof(s_iiot_info.service_name),
-                                     s_iiot_info.pop, sizeof(s_iiot_info.pop));
                 s_iiot_info.qr_valid = true;
                 s_iiot_info.provisioned = false;
                 s_iiot_info.state = IIOT_STATE_PROVISIONING;
@@ -286,57 +267,71 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
 }
 
 /*
- * Remote Write Callback (Runs in RainMaker MQTT / Local Control context)
+ * Bulk Remote Write Callback (Runs in RainMaker MQTT / Local Control / NVS Init context)
  * Enforces IEC 60730 Class B Safety Boundaries:
  *  - Remote clients can NEVER directly energize GPIO4 relay.
  *  - Remote Acknowledge Alarm only requests unlatching (accepted only if eCO2 <= recovery_ppm).
- *  - Remote Warning/Alarm threshold changes are validated and clamped by app_controller_set_thresholds().
+ *  - Remote Warning/Alarm threshold changes (or NVS-restored values on ESP_RMAKER_REQ_SRC_INIT)
+ *    are validated together and clamped by app_controller_set_thresholds().
+ *  - Note: esp_rmaker_device_set_params() automatically calls esp_rmaker_report_updated_params()
+ *    after bulk_write_cb returns ESP_OK, so we only call esp_rmaker_param_update() here.
  */
-static esp_err_t co2_rmaker_write_cb(const esp_rmaker_device_t *device,
-                                     const esp_rmaker_param_t *param,
-                                     const esp_rmaker_param_val_t val,
-                                     void *priv_data,
-                                     esp_rmaker_write_ctx_t *ctx)
+static esp_err_t co2_rmaker_bulk_write_cb(const esp_rmaker_device_t *device,
+                                          const esp_rmaker_param_write_req_t write_req[],
+                                          uint8_t count,
+                                          void *priv_data,
+                                          esp_rmaker_write_ctx_t *ctx)
 {
     (void)device;
     (void)priv_data;
 
-    const char *param_name = esp_rmaker_param_get_name(param);
-    if (param_name == NULL) {
-        return ESP_FAIL;
-    }
+    uint16_t req_warn = 0U;
+    uint16_t req_alarm = 0U;
+    bool thresh_updated = false;
 
-    if (ctx != NULL) {
-        ESP_LOGI(TAG, "Received remote write for '%s' via %s",
-                 param_name, esp_rmaker_device_cb_src_to_str(ctx->src));
-    }
-
-    if (strcmp(param_name, PARAM_ACK_ALARM) == 0) {
-        if (val.val.b) {
-            ESP_LOGI(TAG, "Remote Alarm Acknowledge requested via ESP RainMaker");
-            app_controller_acknowledge_alarm();
+    for (uint8_t i = 0; i < count; i++) {
+        const esp_rmaker_param_t *param = write_req[i].param;
+        const esp_rmaker_param_val_t val = write_req[i].val;
+        const char *param_name = esp_rmaker_param_get_name(param);
+        if (param_name == NULL) {
+            continue;
         }
-        /* Always report back false so the toggle/trigger resets cleanly in the mobile app */
-        esp_rmaker_param_update_and_report(param, esp_rmaker_bool(false));
-        return ESP_OK;
+
+        if (ctx != NULL && ctx->src != ESP_RMAKER_REQ_SRC_INIT) {
+            ESP_LOGI(TAG, "Received remote write for '%s' via %s",
+                     param_name, esp_rmaker_device_cb_src_to_str(ctx->src));
+        }
+
+        if (strcmp(param_name, PARAM_ACK_ALARM) == 0) {
+            if (val.val.b) {
+                ESP_LOGI(TAG, "Remote Alarm Acknowledge requested via ESP RainMaker");
+                app_controller_acknowledge_alarm();
+            }
+            /* Always reset toggle state to false */
+            (void)esp_rmaker_param_update(param, esp_rmaker_bool(false));
+        } else if (strcmp(param_name, PARAM_WARN_THRESH) == 0) {
+            if (val.val.i > 0) {
+                req_warn = (uint16_t)val.val.i;
+                thresh_updated = true;
+            }
+        } else if (strcmp(param_name, PARAM_ALARM_THRESH) == 0) {
+            if (val.val.i > 0) {
+                req_alarm = (uint16_t)val.val.i;
+                thresh_updated = true;
+            }
+        }
     }
 
-    if (strcmp(param_name, PARAM_WARN_THRESH) == 0) {
-        uint16_t active_warn = 0;
-        uint16_t active_alarm = 0;
-        uint16_t req_warn = (val.val.i > 0) ? (uint16_t)val.val.i : 0U;
-        (void)app_controller_set_thresholds(req_warn, 0U, &active_warn, &active_alarm);
-        esp_rmaker_param_update_and_report(param, esp_rmaker_int((int)active_warn));
-        return ESP_OK;
-    }
-
-    if (strcmp(param_name, PARAM_ALARM_THRESH) == 0) {
-        uint16_t active_warn = 0;
-        uint16_t active_alarm = 0;
-        uint16_t req_alarm = (val.val.i > 0) ? (uint16_t)val.val.i : 0U;
-        (void)app_controller_set_thresholds(0U, req_alarm, &active_warn, &active_alarm);
-        esp_rmaker_param_update_and_report(param, esp_rmaker_int((int)active_alarm));
-        return ESP_OK;
+    if (thresh_updated) {
+        uint16_t active_warn = 0U;
+        uint16_t active_alarm = 0U;
+        (void)app_controller_set_thresholds(req_warn, req_alarm, &active_warn, &active_alarm);
+        if (s_param_warn_thresh != NULL) {
+            (void)esp_rmaker_param_update(s_param_warn_thresh, esp_rmaker_int((int)active_warn));
+        }
+        if (s_param_alarm_thresh != NULL) {
+            (void)esp_rmaker_param_update(s_param_alarm_thresh, esp_rmaker_int((int)active_alarm));
+        }
     }
 
     return ESP_OK;
@@ -379,12 +374,13 @@ static void rmaker_report_work_fn(void *priv_data)
              snap.hp_all_pass ? "OK" : "WAIT",
              (snap.io4_ok && snap.sens_ok) ? "OK" : "FLT");
 
+    /* Update runtime telemetry parameters (do NOT call esp_rmaker_param_update on
+     * PROP_FLAG_PERSIST threshold parameters here, as esp_rmaker_param_update writes
+     * PROP_FLAG_PERSIST parameters to NVS flash on every call!). */
     (void)esp_rmaker_param_update(s_param_safety_state, esp_rmaker_str(state_str));
     (void)esp_rmaker_param_update(s_param_hum_rh,       esp_rmaker_float(snap.hum_rh));
     (void)esp_rmaker_param_update(s_param_relay_closed, esp_rmaker_bool(snap.relay_closed));
     (void)esp_rmaker_param_update(s_param_bist_diag,    esp_rmaker_str(bist_buf));
-    (void)esp_rmaker_param_update(s_param_warn_thresh,  esp_rmaker_int((int)snap.warn_ppm));
-    (void)esp_rmaker_param_update(s_param_alarm_thresh, esp_rmaker_int((int)snap.alarm_ppm));
 
     if (esp_rmaker_time_check()) {
         /* Update the first two time-series parameters locally, then call
@@ -455,22 +451,16 @@ esp_err_t iiot_nvs_init(void)
     }
     ESP_ERROR_CHECK(err);
 
-    /* Pre-populate Node ID and default BLE QR payload from base MAC address
-     * so LCD Screen 2 has a valid QR code immediately at boot. */
+    /* Pre-populate default BLE Service Name, PoP, and QR payload using
+     * rmaker_app_network's helpers so LCD Screen 2 has a valid QR code immediately. */
     uint8_t mac[6] = {0};
+    char default_node_id[16] = {0};
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
-        snprintf(s_iiot_info.node_id, sizeof(s_iiot_info.node_id),
+        snprintf(default_node_id, sizeof(default_node_id),
                  "%02X%02X%02X%02X%02X%02X",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        snprintf(s_iiot_info.service_name, sizeof(s_iiot_info.service_name),
-                 "PROV_%02x%02x%02x", mac[3], mac[4], mac[5]);
-        snprintf(s_iiot_info.pop, sizeof(s_iiot_info.pop),
-                 "%02x%02x%02x%02x", mac[2], mac[3], mac[4], mac[5]);
-        snprintf(s_iiot_info.qr_payload, sizeof(s_iiot_info.qr_payload),
-                 "{\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\",\"transport\":\"ble\"}",
-                 s_iiot_info.service_name, s_iiot_info.pop);
-        s_iiot_info.qr_valid = true;
     }
+    populate_provisioning_qr_info(default_node_id);
 
     s_nvs_initialized = true;
     ESP_LOGI(TAG, "Phase 1 NVS initialized (Node=%s, Default BLE=%s, PoP=%s)",
@@ -517,27 +507,9 @@ static void rmaker_init_and_net_start_task(void *arg)
         return;
     }
 
-    const char *node_id = esp_rmaker_get_node_id();
-    const char *svc_name = app_network_get_device_service_name();
-    char *pop_str = app_network_get_device_pop(POP_TYPE_MAC);
-
     xSemaphoreTake(s_iiot_mutex, portMAX_DELAY);
-    if (node_id != NULL) {
-        snprintf(s_iiot_info.node_id, sizeof(s_iiot_info.node_id), "%s", node_id);
-    }
-    if (svc_name != NULL && pop_str != NULL) {
-        snprintf(s_iiot_info.service_name, sizeof(s_iiot_info.service_name), "%s", svc_name);
-        snprintf(s_iiot_info.pop, sizeof(s_iiot_info.pop), "%s", pop_str);
-        snprintf(s_iiot_info.qr_payload, sizeof(s_iiot_info.qr_payload),
-                 "{\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\",\"transport\":\"ble\"}",
-                 s_iiot_info.service_name, s_iiot_info.pop);
-        s_iiot_info.qr_valid = true;
-    }
+    populate_provisioning_qr_info(esp_rmaker_get_node_id());
     xSemaphoreGive(s_iiot_mutex);
-
-    if (pop_str != NULL) {
-        free(pop_str);
-    }
 
     /* 4. Create Custom Industrial CO2 Safety Monitor Device & Parameters */
     s_co2_device = esp_rmaker_device_create(RMAKER_DEVICE_NAME, ESP_RMAKER_DEVICE_OTHER, NULL);
@@ -546,7 +518,7 @@ static void rmaker_init_and_net_start_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    esp_rmaker_device_add_cb(s_co2_device, co2_rmaker_write_cb, NULL);
+    esp_rmaker_device_add_bulk_cb(s_co2_device, co2_rmaker_bulk_write_cb, NULL);
     esp_rmaker_device_add_param(s_co2_device,
                                 esp_rmaker_name_param_create(ESP_RMAKER_DEF_NAME_PARAM, RMAKER_DEVICE_NAME));
 
@@ -566,9 +538,7 @@ static void rmaker_init_and_net_start_task(void *arg)
                                                 PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
     esp_rmaker_device_add_param(s_co2_device, s_param_iaq_index);
 
-    s_param_temp_c = esp_rmaker_param_create(PARAM_TEMPERATURE_C, ESP_RMAKER_PARAM_TEMPERATURE,
-                                             esp_rmaker_float(25.0f),
-                                             PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+    s_param_temp_c = esp_rmaker_temperature_param_create(PARAM_TEMPERATURE_C, 25.0f);
     esp_rmaker_device_add_param(s_co2_device, s_param_temp_c);
 
     s_param_hum_rh = esp_rmaker_param_create(PARAM_HUMIDITY_RH, NULL,
@@ -731,10 +701,4 @@ void iiot_rainmaker_service(app_telemetry_t *tel)
     } else {
         s_work_queued = false;
     }
-}
-
-esp_err_t iiot_rainmaker_reset_wifi(void)
-{
-    ESP_LOGW(TAG, "Triggering Wi-Fi reset (2 s delay, then reboot into BLE Provisioning)...");
-    return esp_rmaker_wifi_reset(2, 2);
 }

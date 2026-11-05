@@ -60,11 +60,6 @@ esp_err_t iiot_rainmaker_start_after_app_init(void);
  */
 void iiot_rainmaker_service(app_telemetry_t *tel);
 
-/**
- * @brief Request a Wi-Fi credential reset to re-enter BLE QR provisioning mode.
- */
-esp_err_t iiot_rainmaker_reset_wifi(void);
-
 #ifdef __cplusplus
 }
 #endif
