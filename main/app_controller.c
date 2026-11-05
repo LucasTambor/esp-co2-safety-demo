@@ -22,6 +22,9 @@
 #include "esp_attr.h"
 #include "soc/soc.h"
 #include "soc/pcr_reg.h"
+#include "soc/spi_reg.h"
+#include "soc/sha_reg.h"
+#include "soc/aes_reg.h"
 #include "modem/reg_base.h"
 #include "modem/modem_syscon_reg.h"
 #endif
@@ -50,6 +53,7 @@ extern const uint8_t ulp_co2_safety_bin_start[] asm("_binary_ulp_co2_safety_bin_
 extern const uint8_t ulp_co2_safety_bin_end[]   asm("_binary_ulp_co2_safety_bin_end");
 
 static app_telemetry_t s_tel = {0};
+static app_safety_shadow_t s_shadow = {0};
 static int64_t s_last_lp_rx_time_us = 0;
 
 /* Button polling state (Active-LOW on GPIO28) */
@@ -57,6 +61,37 @@ static bool s_btn_pressed = false;
 static bool s_btn_long_handled = false;
 static int64_t s_btn_press_start_us = 0;
 static bool s_ack_requested = false;
+
+/*
+ * Bitwise-inverted shadow redundancy helpers for .dram0.bss safety variables
+ * (IEC 60730-1 Table H.1 Component 4.2 & 5.1, Clause H.2.19.4.2 / H.2.18.15, SR-11).
+ */
+static inline void sync_safety_shadow(void)
+{
+    s_shadow.state_inv                  = ~((uint32_t)s_tel.state);
+    s_shadow.app_fault_mask_inv         = ~s_tel.app_fault_mask;
+    s_shadow.warning_threshold_ppm_inv  = (uint16_t)~s_tel.warning_threshold_ppm;
+    s_shadow.alarm_threshold_ppm_inv    = (uint16_t)~s_tel.alarm_threshold_ppm;
+    s_shadow.recovery_threshold_ppm_inv = (uint16_t)~s_tel.recovery_threshold_ppm;
+}
+
+static bool verify_safety_shadow(void)
+{
+    if (s_shadow.state_inv                  != ~((uint32_t)s_tel.state) ||
+        s_shadow.app_fault_mask_inv         != ~s_tel.app_fault_mask ||
+        s_shadow.warning_threshold_ppm_inv  != (uint16_t)~s_tel.warning_threshold_ppm ||
+        s_shadow.alarm_threshold_ppm_inv    != (uint16_t)~s_tel.alarm_threshold_ppm ||
+        s_shadow.recovery_threshold_ppm_inv != (uint16_t)~s_tel.recovery_threshold_ppm) {
+        ESP_LOGE(TAG, "SAFETY SHADOW CORRUPTION in .dram0.bss! Forcing safe state (GPIO4=LOW) and withholding checkpoints.");
+        s_tel.app_fault_mask |= APP_FAULT_DATA_CORRUPTION;
+        s_tel.state = APP_STATE_PERIPH_FAULT;
+        s_tel.lp_link_state = LP_LINK_CKPT_WITHHELD;
+        sync_safety_shadow();
+        relay_actuator_force_safe_state();
+        return false;
+    }
+    return true;
+}
 
 #ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
 /*
@@ -112,6 +147,27 @@ static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr
 
 IRAM_ATTR int __wrap_bist_ram_test_march_a(void)
 {
+    /* 0. Wait (< 1 ms) for any in-flight burst DMA transaction (SPI2 LCD,
+     *    SHA-DMA, or AES-DMA) to complete before gating clocks and marching SRAM.
+     *    Note 1: Do NOT wait on I2S0 PDM TX's circular GDMA ring (bsp_audio_init
+     *    keeps an I2S TX GDMA channel parked=0 continuously for zero-pop audio)
+     *    — I2S TX is safely frozen in place via PCR_I2S_TX_CLKM_EN below.
+     *    Note 2: Check PCR_SHA_CLK_EN / PCR_AES_CLK_EN before reading SHA_BUSY_REG /
+     *    AES_STATE_REG so we never read an unclocked peripheral register. */
+    uint32_t hw_wait_guard = 250000U;
+    while (--hw_wait_guard > 0U) {
+        bool spi_busy = ((REG_READ(PCR_SPI2_CONF_REG) & PCR_SPI2_CLK_EN) != 0U) &&
+                        ((REG_READ(SPI_CMD_REG(2)) & SPI_USR) != 0U);
+        bool sha_busy = ((REG_READ(PCR_SHA_CONF_REG) & PCR_SHA_CLK_EN) != 0U) &&
+                        (REG_READ(SHA_BUSY_REG) != 0U);
+        bool aes_busy = ((REG_READ(PCR_AES_CONF_REG) & PCR_AES_CLK_EN) != 0U) &&
+                        ((REG_READ(AES_STATE_REG) & AES_STATE) == 1U);
+        if (!spi_busy && !sha_busy && !aes_busy) {
+            break;
+        }
+        __asm__ volatile("nop");
+    }
+
     /* 1. Save current peripheral & modem DMA clock-gate registers in .dram0.safe_ram */
     s_saved_pcr_gdma_conf   = REG_READ(PCR_GDMA_CONF_REG);
     s_saved_pcr_spi2_clkm   = REG_READ(PCR_SPI2_CLKM_CONF_REG);
@@ -374,9 +430,14 @@ esp_err_t app_controller_set_thresholds(uint16_t warning_ppm,
         return ESP_ERR_INVALID_ARG;
     }
 
+    if (!verify_safety_shadow()) {
+        return ESP_FAIL;
+    }
+
     s_tel.warning_threshold_ppm  = new_warn;
     s_tel.alarm_threshold_ppm    = new_alarm;
     s_tel.recovery_threshold_ppm = (uint16_t)(new_alarm - hyst);
+    sync_safety_shadow();
 
     if (out_warn != NULL) {
         *out_warn = s_tel.warning_threshold_ppm;
@@ -399,6 +460,7 @@ void app_controller_inject_hang_fault(void)
         s_tel.app_fault_mask |= APP_FAULT_INJECTED_HANG;
         s_tel.state = APP_STATE_PERIPH_FAULT;
         s_tel.lp_link_state = LP_LINK_CKPT_WITHHELD;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         (void)relay_actuator_verify_readback(&s_tel.relay);
         ESP_LOGW(TAG, "====================================================================");
@@ -420,11 +482,13 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
     s_tel.warning_threshold_ppm  = (uint16_t)CONFIG_CO2_WARNING_THRESHOLD_PPM;
     s_tel.alarm_threshold_ppm    = (uint16_t)CONFIG_CO2_ALARM_THRESHOLD_PPM;
     s_tel.recovery_threshold_ppm = (uint16_t)(CONFIG_CO2_ALARM_THRESHOLD_PPM - CONFIG_CO2_HYSTERESIS_PPM);
+    sync_safety_shadow();
 
     /* 0. Immediately place Relay Actuator in De-Energized (LOW) Safe State */
     if (relay_actuator_init() != ESP_OK) {
         s_tel.app_fault_mask |= APP_FAULT_RELAY_READBACK;
         s_tel.state = APP_STATE_PERIPH_FAULT;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         if (telemetry_out != NULL) {
             *telemetry_out = s_tel;
@@ -449,6 +513,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
     if (err != 0) {
         ESP_LOGE(TAG, "Failed to start Host Diagnostic Agent: %d", err);
         s_tel.state = APP_STATE_PERIPH_FAULT;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         if (telemetry_out != NULL) {
             *telemetry_out = s_tel;
@@ -463,6 +528,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
         ESP_LOGE(TAG, "Timeout waiting for LP companion post-boot status");
         s_tel.lp_link_state = LP_LINK_TIMEOUT;
         s_tel.state = APP_STATE_PERIPH_FAULT;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         if (telemetry_out != NULL) {
             *telemetry_out = s_tel;
@@ -480,6 +546,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
         s_tel.app_fault_mask |= APP_FAULT_RELAY_READBACK;
         s_tel.state = APP_STATE_PERIPH_FAULT;
         s_tel.lp_link_state = LP_LINK_CKPT_WITHHELD;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         if (telemetry_out != NULL) {
             *telemetry_out = s_tel;
@@ -492,6 +559,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
         s_tel.app_fault_mask |= APP_FAULT_SENSOR_PLAUS;
         s_tel.state = APP_STATE_PERIPH_FAULT;
         s_tel.lp_link_state = LP_LINK_CKPT_WITHHELD;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         if (telemetry_out != NULL) {
             *telemetry_out = s_tel;
@@ -508,6 +576,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
             ESP_LOGE(TAG, "Runtime LP_STATUS timeout on warmup loop %d", i);
             s_tel.lp_link_state = LP_LINK_TIMEOUT;
             s_tel.state = APP_STATE_PERIPH_FAULT;
+            sync_safety_shadow();
             relay_actuator_force_safe_state();
             if (telemetry_out != NULL) {
                 *telemetry_out = s_tel;
@@ -532,6 +601,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
             }
             s_tel.state = APP_STATE_PERIPH_FAULT;
             s_tel.lp_link_state = LP_LINK_CKPT_WITHHELD;
+            sync_safety_shadow();
             relay_actuator_force_safe_state();
             if (telemetry_out != NULL) {
                 *telemetry_out = s_tel;
@@ -550,6 +620,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
         s_tel.app_fault_mask |= APP_FAULT_RELAY_READBACK;
         s_tel.state = APP_STATE_PERIPH_FAULT;
         s_tel.lp_link_state = LP_LINK_CKPT_WITHHELD;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         (void)relay_actuator_verify_readback(&s_tel.relay);
         if (telemetry_out != NULL) {
@@ -560,6 +631,7 @@ esp_err_t app_controller_init(app_telemetry_t *telemetry_out)
 
     (void)relay_actuator_verify_readback(&s_tel.relay);
     s_tel.state = APP_STATE_NORMAL;
+    sync_safety_shadow();
     ESP_ERROR_CHECK(esp_sleep_enable_ulp_wakeup());
 
     ESP_LOGI(TAG, "Application Controller initialized -> State=%s, Relay=ENERGIZED (Warning=%" PRIu16 " ppm, Alarm=%" PRIu16 " ppm, Recovery<=%" PRIu16 " ppm)",
@@ -647,11 +719,17 @@ static void evaluate_co2_control_logic(void)
     default:
         break;
     }
+
+    sync_safety_shadow();
 }
 
 esp_err_t app_controller_step(app_telemetry_t *telemetry_out)
 {
     uint32_t status = 0;
+
+    /* Verify .dram0.bss safety state & threshold shadow integrity before control evaluation
+     * (IEC 60730-1 Table H.1 Component 4.2 & 5.1, Clause H.2.19.4.2 / H.2.18.15, SR-11). */
+    bool shadow_ok = verify_safety_shadow();
 
     poll_user_button();
 
@@ -684,7 +762,7 @@ esp_err_t app_controller_step(app_telemetry_t *telemetry_out)
     /* Execute application-specific peripheral checks (BME690 + GPIO4 Readback) */
     bool sensor_ok = (co2_sensor_service(&s_tel.sensor) == ESP_OK);
 
-    if (sensor_ok && s_tel.state != APP_STATE_PERIPH_FAULT) {
+    if (shadow_ok && sensor_ok && s_tel.state != APP_STATE_PERIPH_FAULT) {
         evaluate_co2_control_logic();
     }
 
@@ -696,6 +774,7 @@ esp_err_t app_controller_step(app_telemetry_t *telemetry_out)
     if (!sensor_ok) {
         s_tel.app_fault_mask |= APP_FAULT_SENSOR_PLAUS;
     }
+    sync_safety_shadow();
 
     /* Report alive checkpoint to HDA ONLY if application peripherals are plausible.
      * If a peripheral fault or injected hang occurred, de-energize GPIO4 and
@@ -707,6 +786,7 @@ esp_err_t app_controller_step(app_telemetry_t *telemetry_out)
     } else {
         s_tel.state = APP_STATE_PERIPH_FAULT;
         s_tel.lp_link_state = LP_LINK_CKPT_WITHHELD;
+        sync_safety_shadow();
         relay_actuator_force_safe_state();
         (void)relay_actuator_verify_readback(&s_tel.relay);
     }

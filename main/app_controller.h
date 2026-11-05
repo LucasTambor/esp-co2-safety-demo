@@ -89,6 +89,22 @@ typedef struct {
 #define APP_FAULT_RELAY_READBACK     (1U << 0) /**< GPIO4 physical pad readback disagreed with commanded state */
 #define APP_FAULT_SENSOR_PLAUS       (1U << 1) /**< BME690 communication, heater, range, or stuck fault */
 #define APP_FAULT_INJECTED_HANG      (1U << 2) /**< User button long-press injected checkpoint starvation */
+#define APP_FAULT_DATA_CORRUPTION    (1U << 3) /**< Bitwise-inverted shadow redundancy mismatch (.dram0.bss) */
+
+/**
+ * @brief Bitwise-inverted shadow-copy redundancy record for safety-critical state
+ *        and threshold variables residing in .dram0.bss (below _heap_start).
+ *
+ * Implements IEC 60730-1 Edition 5.1 Table H.1 Component 4.2 & 5.1
+ * (Clause H.2.19.4.2 One-bit redundancy / H.2.18.15 Reciprocal comparison, SR-11).
+ */
+typedef struct {
+    uint32_t state_inv;                  /**< ~(uint32_t)s_tel.state */
+    uint32_t app_fault_mask_inv;         /**< ~s_tel.app_fault_mask */
+    uint16_t warning_threshold_ppm_inv;  /**< (uint16_t)~s_tel.warning_threshold_ppm */
+    uint16_t alarm_threshold_ppm_inv;    /**< (uint16_t)~s_tel.alarm_threshold_ppm */
+    uint16_t recovery_threshold_ppm_inv; /**< (uint16_t)~s_tel.recovery_threshold_ppm */
+} app_safety_shadow_t;
 
 /**
  * @brief Read-only LP-Core BIST status telemetry (reported by LP companion via LP_STATUS).
