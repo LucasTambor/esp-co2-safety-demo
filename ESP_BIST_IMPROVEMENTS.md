@@ -7,7 +7,7 @@
 
 ---
 
-## Overview of Proposed Improvements (`IMP-1` .. `IMP-9`)
+## Overview of Proposed Improvements (`IMP-1` .. `IMP-11`)
 
 | ID | Priority | Area | Summary | IEC 60730-1 Clause |
 | :--- | :---: | :--- | :--- | :--- |
@@ -21,6 +21,7 @@
 | **`IMP-8`** | **P2** | `BIST_HD_AUDIT_CLOCK` | Cross-core reciprocal clock drift audit comparing LP `RTC_SLOW_CLK` against HP `48 MHz XTAL_CLK` (`SYSTIMER`) | H.2.18.10.1 |
 | **`IMP-9`** | **P2** | `BIST_HD_AUDIT_STACK` / `GPIO` / `DUAL_CHANNEL` | Implement HP FreeRTOS task stack watermark/canary audit and LP_IO redundant safe-state actuator cut-off | H.2.19.6 / H.2.16.7 |
 | **`IMP-10`** | **P2** | `bist_ram.c` / `BIST_HD_AUDIT_RAM` | Add windowed Abraham coupling-fault RAM audit (`bist_ram_test_abraham()`) to `BIST_HD_AUDIT_RAM` and upper-bound IRQ storm counter to `BIST_HD_AUDIT_IRQ_LATENCY` | H.2.19.6 / H.2.18.10.4 |
+| **`IMP-11`** | **P0** | `bist_hd_companion.c` / `bist_hd_comp_port_idf.c` / `LP_APM` | Bounded LP mailbox TX timeout, `LP_WDT` tamper/disarm recovery in `bist_hd_safe_state()`, LP-autonomous handling of HP `SW_CPU` resets, and hardware `LP_APM` / `LP_TEE` protection blocking HP from resetting/modifying LP | H.2.16.5 / H.2.18.10.4 / FFI |
 
 ---
 
@@ -323,3 +324,146 @@ Implement `BIST_HD_AUDIT_CLOCK` in `bist_hd_companion.c` and `bist_hd_audits.c`:
 ### Proposed Solution
 1. **HP Abraham Pair Step**: Add an option `CONFIG_ESP_BIST_HD_AUDIT_RAM_ABRAHAM` so `BIST_HD_AUDIT_RAM` advances one `(part_a, part_b)` pair of `bist_ram_test_abraham()` per audit cycle alongside `bist_ram_test_march_a()`.
 2. **Interrupt Frequency Counter**: Track the total HP interrupt entry count (`s_hp_irq_count`) or CLIC interrupt counter per companion loop and verify that the delta stays within `[min_expected_irqs .. max_allowed_irqs]` per time slot.
+
+---
+
+## `IMP-11`: Bounded LP Companion Mailbox TX, `LP_WDT` Tamper Recovery & LP-Autonomous Handling of HP Software Resets (`rst:0xc / SW_CPU`)
+
+### 11.1 Architectural & Safety Principle (Freedom From Interference)
+In an asymmetric IEC 60730-1 / IEC 61508 safety architecture where the **LP Safety Companion (`ulp_lp_core`)** acts as the independent safety monitor and watchdog master for the **HP Host Processor**, **the monitored HP core must never reset, stall, or overwrite the running LP Safety Companion**.
+
+Allowing or requiring the HP application to stop/reset the LP CPU (`LPPERI.clk_en.lp_cpu_ck_en = 0` / `ulp_lp_core_load_binary()`) on a warm HP reboot (`rst:0xc (SW_CPU)` from `esp_restart()`) violates **Freedom From Interference (FFI)**: a malfunctioning or runaway HP core could execute that exact code path to silence or corrupt its own safety monitor.
+
+### 11.2 Root Cause of the `rst:0xc (SW_CPU)` Post-Reboot Failure in Current HDA
+When the HP core executes `esp_restart()` (e.g., triggered by a remote IIoT reboot command `{"System":{"Reboot":true}}`), `esp_rom_software_reset_cpu(0)` resets **only** the HP CPU (`rst:0xc (SW_CPU)`), leaving the LP core and LP SRAM (`0x50000000`) running. Three interacting defects occur across ESP-IDF and `esp-bist`:
+
+1. **ESP-IDF HP Reboot & Startup Silently Disarms `LP_WDT` (`WDT_RWDT`)**:
+   - In `components/esp_system/port/soc/esp32c5/system_internal.c:152`, `esp_restart_noos()` overwrites `WDT_RWDT` (`LP_WDT`) with a `1000 ms` flashboot guard.
+   - In `components/bootloader_support/src/bootloader_init.c:94`, the 2nd-stage bootloader reconfigures `WDT_RWDT` to `9000 ms`.
+   - In `components/esp_system/startup_funcs.c:133` (`init_disable_rtc_wdt`), **ESP-IDF's HP startup code unconditionally disables `WDT_RWDT` (`LP_WDT`)** before `app_main()` is reached!
+   - Consequently, when the LP Safety Companion stops feeding `LP_WDT` after entering `bist_hd_safe_state()`, **`LP_WDT` never fires** because the rebooting HP core disarmed it!
+
+2. **Infinite Blocking (`MAILBOX_SEND_WAIT = -1`) in `bist_hd_comp_port_send()` Wedges the LP Companion**:
+   - In `src/bist/companion/idf/bist_hd_comp_port_idf.c:19`:
+     ```c
+     #define MAILBOX_SEND_WAIT (-1)
+     ```
+     and in `src/bist/companion/zephyr/bist_hd_comp_port_zephyr.c:153`:
+     ```c
+     while (mbox_send_dt(&s_tx, &out) == -EBUSY) {
+         bist_hd_comp_port_delay_us(HD_MBOX_RETRY_US);
+     }
+     ```
+   - While the HP core is rebooting through the bootloader, the LP companion times out waiting for a Q&A challenge answer, enters `bist_hd_safe_state()`, and calls `bist_hd_comp_port_send(&notify)` (`BIST_HD_MSG_SAFE_STATE_NOTIFY`).
+   - If an earlier `LP_STATUS` or `CHALLENGE` frame was unacknowledged when HP entered `esp_restart()` (or when `bist_hd_safe_state()` sends `SAFE_STATE_NOTIFY`), `lp_core_mailbox_send(s_mailbox, words[i], -1)` **spins in `while (1)` forever** waiting for an HP ACK!
+
+3. **HP Attempting `ulp_lp_core_load_binary()` Over a Running LP Companion Corrupts Execution & Triggers a Delayed PMU Sleep-Reset**:
+   - If the HP application naively calls `ulp_lp_core_load_binary()` + `ulp_lp_core_run()` on `rst:0xc (SW_CPU)`, `ulp_lp_core_stop()` sets `PMU.lp_ext.pwr1.sleep_req = 1` without gating `LPPERI.clk_en.lp_cpu_ck_en`.
+   - Because `PMU.lp_ext.pwr0.slp_stall_en = 1` and `slp_reset_en = 1` remain armed from the prior boot with `slp_stall_wait = 255` (`LP_SLOW_CLK` cycles $\approx 1.7\text{ ms}$), the 240 MHz HP core finishes `hal_memset` + `hal_memcpy` + `ulp_lp_core_run()` in $< 200\text{ }\mu\text{s}$, and then **1.5 ms later the PMU sleep FSM finishes its countdown and stalls/resets the newly booted LP companion**.
+   - As a result, `bist_hd_companion_init()` misses `AGENT_READY`, times out after `CONFIG_ESP_BIST_HD_AGENT_READY_TIMEOUT_US` (`2,500 ms` at `16 MHz`), sends `SAFE_STATE_NOTIFY` (which falsely unblocks HP's `AGENT_READY` mailbox send via `ETS_PMU_INTR_SOURCE`), and exits `main()` before `lp_wdt_init()` is ever called.
+
+### 11.3 Proposed HDA (`esp-bist`) Solution
+
+#### A. Bounded TX Timeout in `bist_hd_comp_port_send()` (`src/bist/companion/idf/bist_hd_comp_port_idf.c` & `zephyr`)
+Replace `MAILBOX_SEND_WAIT (-1)` with a bounded cycle timeout (`CONFIG_ESP_BIST_HD_CHALLENGE_WINDOW_US`, default `50 ms`) so the LP Safety Companion can **never** be deadlocked by an unresponsive or rebooting HP core:
+
+```c
+/* src/bist/companion/idf/bist_hd_comp_port_idf.c */
+#ifndef CONFIG_ESP_BIST_HD_CHALLENGE_WINDOW_US
+#define CONFIG_ESP_BIST_HD_CHALLENGE_WINDOW_US 50000
+#endif
+
+#define MAILBOX_SEND_TIMEOUT_US CONFIG_ESP_BIST_HD_CHALLENGE_WINDOW_US
+
+int bist_hd_comp_port_send(const bist_hd_msg_t *msg)
+{
+    uint32_t words[BIST_HD_WIRE_WORDS_MAX];
+    size_t nwords = 0;
+    size_t i;
+    int32_t timeout_cycles = us_to_cycles((int32_t)MAILBOX_SEND_TIMEOUT_US);
+
+    if (bist_hd_msg_encode(msg, words, BIST_HD_WIRE_WORDS_MAX, &nwords) != 0) {
+        return -1;
+    }
+    for (i = 0; i < nwords; i++) {
+        if (lp_core_mailbox_send(s_mailbox, (lp_message_t)words[i], timeout_cycles) != ESP_OK) {
+            return -1;
+        }
+    }
+    return 0;
+}
+```
+
+#### B. Active `LP_WDT` Enforcement in `bist_hd_safe_state()` & `bist_hd_companion_loop()` (`src/bist/companion/bist_hd_companion.c`)
+Ensure that:
+1. Even if `bist_hd_companion_init()` fails before `lp_wdt_init()` (e.g., `no AGENT_READY`), `bist_hd_safe_state()` **always arms `lp_wdt_init(CONFIG_ESP_BIST_WDT_TIMEOUT_US)`** so the system cannot sit in a watchdog-disabled state indefinitely.
+2. While `s_in_safe_state == true` inside `bist_hd_companion_loop()`, if the chip has still not reset after `2 * CONFIG_ESP_BIST_WDT_TIMEOUT_US` (because HP's `esp_restart_noos()` / `bootloader_init` / `init_disable_rtc_wdt` reconfigured or disabled `LP_WDT` during a `SW_CPU` reboot), the LP companion **re-arms `lp_wdt_init(CONFIG_ESP_BIST_WDT_TIMEOUT_US)`** to deterministically escalate any HP-only `SW_CPU` reset into a clean, full hardware `WDT_STAGE_ACTION_RESET_SYSTEM` (`RTCWDT_SYS_RST`):
+
+```c
+/* src/bist/companion/bist_hd_companion.c */
+static uint32_t s_safe_state_enter_tick;
+
+void __attribute__((weak)) bist_hd_safe_state(void)
+{
+    bist_hd_msg_t notify = {0};
+
+    if (s_in_safe_state) {
+        return;
+    }
+    s_in_safe_state = true;
+    s_safe_state_enter_tick = bist_hd_comp_port_tick();
+    ESP_LOGE(TAG, "safe_state");
+
+    /* Ensure LP_WDT is armed even if safe_state was entered during init
+     * (before lp_wdt_init) or if HP reboot code tampered with RWDT. */
+    lp_wdt_init(CONFIG_ESP_BIST_WDT_TIMEOUT_US);
+
+    /* Best-effort notify (bounded timeout) so HP/pytest can observe companion judgment. */
+    notify.type = BIST_HD_MSG_SAFE_STATE_NOTIFY;
+    notify.payload = BIST_HD_STATUS_FAIL;
+    (void)bist_hd_comp_port_send(&notify);
+}
+
+int bist_hd_companion_loop(void)
+{
+    uint32_t result;
+
+    if (s_in_safe_state) {
+        /* If LP_WDT has not reset the SoC within 2x WDT_TIMEOUT_US (e.g., because
+         * an HP SW_CPU reboot overwrote or disabled WDT_RWDT in bootloader/startup),
+         * re-arm LP_WDT so the LP companion deterministically forces a full system reset. */
+        if (bist_hd_comp_port_elapsed_us(s_safe_state_enter_tick) >=
+                (2u * (uint32_t)CONFIG_ESP_BIST_WDT_TIMEOUT_US)) {
+            s_safe_state_enter_tick = bist_hd_comp_port_tick();
+            lp_wdt_init(CONFIG_ESP_BIST_WDT_TIMEOUT_US);
+        }
+        return 0;
+    }
+    ...
+```
+
+#### C. Optional LP Companion Re-Handshake on `BIST_HD_MSG_AGENT_READY` (Without HP Touching LP Core)
+Alternatively (or in addition to full `LP_WDT` escalation), if an HDA system wishes to allow the HP core to perform a warm `SW_CPU` restart (`esp_restart()`) while the LP companion remains continuously running:
+1. **HP Side (`bist_hd_agent_start()` / App Startup)**:
+   - On `esp_rom_get_reset_reason(0) == RESET_REASON_CPU0_SW` (`rst:0xc`), the HP core **must not** call `ulp_lp_core_load_binary()` or `ulp_lp_core_run()`. It simply calls `bist_hd_agent_start()` to send `BIST_HD_MSG_AGENT_READY`.
+2. **LP Side (`bist_hd_companion.c`)**:
+   - When configured with `CONFIG_ESP_BIST_HD_ALLOW_HOST_WARM_RESTART=y`, if the LP companion receives `BIST_HD_MSG_AGENT_READY` (or while waiting in `s_in_safe_state` during a bounded host-reboot window), the LP companion resets its protocol state (`s_seq = 0`, `s_checkpoint_armed = false`, `s_checkpoint_received = false`), re-runs `run_postboot_tests()`, sends `BIST_HD_BIT_POSTBOOT`, and resumes runtime Q&A and catalog audits—**entirely under LP companion control, without the HP core ever resetting or writing to LP SRAM**.
+
+#### D. Hardware Access Permission Management (`LP_APM` / `LP_APM0` / `LP_TEE`) & ESP-IDF `Kconfig` Hardening
+Today, ESP-IDF provides **no single `sdkconfig` option** that prevents the HP core from resetting the LP core or stops `esp_restart_noos()` from touching `LP_WDT` (`WDT_RWDT`):
+- Setting `CONFIG_BOOTLOADER_WDT_ENABLE=n` (or `CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE=y` in `components/bootloader/Kconfig.projbuild:281-311`) prevents `init_disable_rtc_wdt` (`startup_funcs.c:133`) from disabling `WDT_RWDT` right before `app_main()`, **but** `esp_restart_noos()` (`components/esp_system/port/soc/esp32c5/system_internal.c:149-160`) is unconditionally compiled under `#if SOC_RTC_WDT_SUPPORTED` to unlock `WDT_RWDT` and overwrite its timeout to `1000 ms` on every `esp_restart()`.
+- `CONFIG_ULP_NORESET_UNDER_DEBUG` (`components/ulp/Kconfig:124`) only skips `lp_core_ll_reset_register()` when a JTAG debugger is attached (`esp_cpu_dbgr_is_attached()`).
+
+However, **`ESP32-C5` and `ESP32-C6` provide two complementary hardware protection mechanisms—`LP_APM` / `LP_APM0` / `LP_TEE` (bus-matrix level) and locked RISC-V `PMP` entries (`PMP_L = 1`, CPU-core level)—that physically block unauthorized accesses to LP SRAM and LP peripherals**:
+
+1. **What Happens in Hardware When a Protected Region Is Accessed**:
+   - **Via `LP_APM0` / `LP_APM` / `LP_TEE` (`components/soc/esp32c5/include/soc/apm_defs.h:106-123`)**:
+     - **Transaction Blocked Before Reaching Target**: A disallowed write (`sw`/`sh`/`sb`) is **dropped** at the APM filter—the target LP SRAM word or LP peripheral register (`LP_WDT`, `LPPERI`, etc.) is **never modified**. A disallowed read (`lw`) returns `0x00000000` instead of the register/memory contents.
+     - **Hardware Exception Latched & Interrupt Asserted**: The APM controller latches the violation metadata (`excp_info.addr`, `excp_info.id` = `APM_MASTER_HPCORE` or DMA master ID, `excp_info.mode`, `excp_info.type` = `Authority exception` vs. `Space exception`, and `excp_info.regn`) in `LP_APM0_M0_EXCEPTION_INFO0/1_REG` / `LP_APM_M0/M1_EXCEPTION_INFO0/1_REG` and asserts `ETS_LP_APM0_INTR_SOURCE` / `ETS_LP_APM_M0_INTR_SOURCE` / `ETS_LP_APM_M1_INTR_SOURCE`.
+     - **Optional Synchronous Bus Error Trap (`LP_TEE_BUS_ERR_RESP_EN`)**: When `apm_ll_lp_tee_enable_bus_err_resp(true)` is set on `LP_TEE`, a blocked peripheral access returns an AHB/APB bus error to the initiating CPU, trapping synchronously as a RISC-V **`Store/AMO access fault` (`mcause = 7`)** or **`Load access fault` (`mcause = 5`)** with `mtval` set to the faulting address.
+     - *Hardware Privilege Note*: On `ESP32-C5` / `ESP32-C6`, `TEE_M0_MODE_CTRL_REG` (`APM_MASTER_HPCORE`) applies `REE0..2` restrictions when the HP CPU executes in `U-mode` (or for all non-CPU DMA masters unconditionally), whereas HP `M-mode` bus transactions default to `APM_SEC_MODE_TEE`.
+   - **Via Locked HP RISC-V `PMP` Entries (`PMP_L = 1` in `pmpcfg`, Enforced Even in `M-mode`)**:
+     - Unlike `TEE_M0_MODE_CTRL_REG`, a RISC-V Physical Memory Protection (`PMP`) entry with the **Lock bit (`PMP_L = BIT(7)`)** set is enforced by the HP CPU hardware **even when the HP CPU runs in Machine Mode (`M-mode`)**, and cannot be unlocked or modified by `M-mode` software until the HP CPU is reset.
+     - If the HP CPU attempts to write to a `PMP_L | PMP_R` (read-only locked) region covering LP SRAM (`0x50000000..0x50003FFF` outside the mailbox struct) or `LP_WDT` / `LPPERI` (`0x600B1C00..0x600B2BFF`), the instruction is **aborted inside the HP CPU load/store unit before ever reaching the bus**, immediately raising a synchronous **`Store/AMO access fault` (`mcause = 7`)** into the ESP-IDF panic handler, while the LP Safety Companion and `LP_WDT` continue running undisturbed!
+
+
