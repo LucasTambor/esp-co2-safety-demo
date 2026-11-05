@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
@@ -90,8 +91,14 @@ static lv_obj_t *s_lbl_mbx_line2 = NULL;
 /* 6 LP BIST badges + 3 HP Audit badges */
 static lv_obj_t *s_lp_badges[6] = {NULL};
 static lv_obj_t *s_lp_labels[6] = {NULL};
+static uint32_t s_lp_badge_cols[6] = {0};
 static lv_obj_t *s_hp_badges[3] = {NULL};
 static lv_obj_t *s_hp_labels[3] = {NULL};
+static uint32_t s_hp_badge_cols[3] = {0};
+
+static uint32_t s_banner_col_cache = 0;
+static uint32_t s_relay_col_cache = 0;
+static uint32_t s_qr_col_cache = 0;
 
 /* Screen 2 (ESP RainMaker QR Code & Provisioning Status) LVGL Widget Handles */
 static lv_obj_t *s_qr_banner_panel = NULL;
@@ -116,8 +123,12 @@ static void buzzer_audio_task(void *arg)
                 (void)esp_codec_dev_write(s_spk_codec,
                                           s_buzzer_silence_pcm,
                                           sizeof(s_buzzer_silence_pcm));
-                (void)bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+                (void)gpio_set_level(BSP_SPEAKER_EN, 0);
                 pa_enabled = false;
+                if (gpio_get_level(BSP_SPEAKER_EN) != 0) {
+                    ESP_LOGE(TAG, "PA_CTL readback mismatch on GPIO%d (expected LOW/0)",
+                             (int)BSP_SPEAKER_EN);
+                }
             }
             /* Park task indefinitely (0% CPU usage, zero wakeups) until
              * ui_dashboard_update() triggers xTaskNotifyGive() on alarm/fault entry. */
@@ -126,8 +137,12 @@ static void buzzer_audio_task(void *arg)
         }
 
         if (!pa_enabled) {
-            (void)bsp_feature_enable(BSP_FEATURE_SPEAKER, true);
+            (void)gpio_set_level(BSP_SPEAKER_EN, 1);
             pa_enabled = true;
+            if (gpio_get_level(BSP_SPEAKER_EN) != 1) {
+                ESP_LOGE(TAG, "PA_CTL readback mismatch on GPIO%d (expected HIGH/1)",
+                         (int)BSP_SPEAKER_EN);
+            }
         }
 
         /* Number of ~23.2 ms PCM chunks per beep ON phase:
@@ -190,7 +205,12 @@ static void buzzer_audio_init(void)
     /* Call esp_codec_dev_set_out_vol(100) AFTER esp_codec_dev_open() so dev->output_opened
      * is true and software volume is set to 0 dB (unity gain). */
     (void)esp_codec_dev_set_out_vol(s_spk_codec, 100);
-    (void)bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+
+    /* Enable input + output buffer on BSP_SPEAKER_EN (PA_CTL = GPIO1) without
+     * re-running gpio_config() so gpio_get_level() verifies physical pad state
+     * (IEC 60730 H.2.18.12 / [PROD-GAP-6] / SR-13) with zero GPIO conflict logs. */
+    (void)gpio_set_direction(BSP_SPEAKER_EN, GPIO_MODE_INPUT_OUTPUT);
+    (void)gpio_set_level(BSP_SPEAKER_EN, 0);
 
     BaseType_t task_ok = xTaskCreate(buzzer_audio_task,
                                      "buzzer_task",
@@ -259,13 +279,35 @@ static void create_badge(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int3
     *out_lbl = lbl;
 }
 
-static void set_badge_status(lv_obj_t *box, bool valid, bool pass)
+static void update_label_if_changed(lv_obj_t *lbl, const char *new_txt)
+{
+    if (lbl == NULL || new_txt == NULL) {
+        return;
+    }
+    const char *cur = lv_label_get_text(lbl);
+    if (cur == NULL || strcmp(cur, new_txt) != 0) {
+        lv_label_set_text(lbl, new_txt);
+    }
+}
+
+static void update_bg_color_if_changed(lv_obj_t *obj, uint32_t *cached_col, uint32_t new_col)
+{
+    if (obj == NULL || cached_col == NULL) {
+        return;
+    }
+    if (*cached_col != new_col) {
+        *cached_col = new_col;
+        lv_obj_set_style_bg_color(obj, lv_color_hex(new_col), 0);
+    }
+}
+
+static void set_badge_status(lv_obj_t *box, uint32_t *cached_col, bool valid, bool pass)
 {
     uint32_t col = COL_INIT_BLUE;
     if (valid) {
         col = pass ? COL_OK_GREEN : COL_ALARM_RED;
     }
-    lv_obj_set_style_bg_color(box, lv_color_hex(col), 0);
+    update_bg_color_if_changed(box, cached_col, col);
 }
 
 static void build_screen1_main_dashboard(lv_obj_t *parent)
@@ -689,73 +731,71 @@ void ui_dashboard_update(const app_telemetry_t *tel)
         banner_txt = "BOOT BIST INIT";
         break;
     }
-    lv_obj_set_style_bg_color(s_banner_panel, lv_color_hex(banner_col), 0);
-    lv_label_set_text(s_lbl_banner_state, banner_txt);
-    lv_obj_center(s_lbl_banner_state);
+    update_bg_color_if_changed(s_banner_panel, &s_banner_col_cache, banner_col);
+    update_label_if_changed(s_lbl_banner_state, banner_txt);
 
     char buf[96];
-    snprintf(buf, sizeof(buf), "%s\n%cLP:%" PRIu32,
+    snprintf(buf, sizeof(buf), "%s\nLP:%04" PRIu32,
              iiot_cloud_state_to_str(tel->iiot.state),
-             (tel->lp_rx_count & 1U) ? '*' : ' ',
              tel->lp_rx_count % 10000U);
-    lv_label_set_text(s_lbl_banner_hb, buf);
+    update_label_if_changed(s_lbl_banner_hb, buf);
 
     /* 2. Process & eCO2 Card */
     snprintf(buf, sizeof(buf), "%" PRIu16 " ppm", tel->sensor.eco2_ppm);
-    lv_label_set_text(s_lbl_eco2_val, buf);
+    update_label_if_changed(s_lbl_eco2_val, buf);
 
     snprintf(buf, sizeof(buf), "W:%" PRIu16 "  A:%" PRIu16 "  Rec<=%" PRIu16 " ppm",
              tel->warning_threshold_ppm, tel->alarm_threshold_ppm, tel->recovery_threshold_ppm);
-    lv_label_set_text(s_lbl_eco2_setpoints, buf);
+    update_label_if_changed(s_lbl_eco2_setpoints, buf);
 
     snprintf(buf, sizeof(buf), "T:%.1fC RH:%.0f%% G:%.0fk IAQ:%" PRIu16,
              tel->sensor.temperature_c,
              tel->sensor.humidity_rh,
              tel->sensor.gas_resistance_ohm / 1000.0f,
              tel->sensor.iaq_index);
-    lv_label_set_text(s_lbl_env_vals, buf);
+    update_label_if_changed(s_lbl_env_vals, buf);
 
     /* 3. Relay & I/O Plausibility Card */
     bool relay_closed = tel->relay.commanded_energized && (tel->relay.actual_pin_level == 1);
     bool buzzer_active = (tel->state == APP_STATE_CO2_ALARM || tel->state == APP_STATE_PERIPH_FAULT);
-    lv_obj_set_style_bg_color(s_relay_badge,
-                              lv_color_hex(relay_closed ? COL_OK_GREEN : COL_ALARM_RED), 0);
+    update_bg_color_if_changed(s_relay_badge, &s_relay_col_cache,
+                               relay_closed ? COL_OK_GREEN : COL_ALARM_RED);
     snprintf(buf, sizeof(buf), "RELAY: %s (%d)",
              tel->relay.commanded_energized ? "CLOSED" : "OPEN",
              tel->relay.actual_pin_level);
-    lv_label_set_text(s_lbl_relay_state, buf);
+    update_label_if_changed(s_lbl_relay_state, buf);
 
     snprintf(buf, sizeof(buf), "IO4:%s BUZ:%s\nSENS:%s",
              tel->relay.readback_ok ? "OK" : "ERR",
              buzzer_active ? "ON" : "OFF",
              tel->sensor.plausible ? "OK" : "ERR");
-    lv_label_set_text(s_lbl_relay_rdbk, buf);
+    update_label_if_changed(s_lbl_relay_rdbk, buf);
 
     /* 4. LP <-> HP Mailbox Communication Bar */
     snprintf(buf, sizeof(buf), "MBX:%s | QA/IRQ:%s",
              lp_link_state_to_str(tel->lp_link_state),
              tel->hp_audit.qa_and_irq_ok ? "OK" : "WAIT");
-    lv_label_set_text(s_lbl_mbx_line1, buf);
+    update_label_if_changed(s_lbl_mbx_line1, buf);
 
     snprintf(buf, sizeof(buf), "RX:%" PRIu32 " CKPT:%" PRIu32 " M:%08" PRIx32 "h",
              tel->lp_rx_count, tel->ckpt_tx_count, tel->lp_bist.runtime_raw_mask);
-    lv_label_set_text(s_lbl_mbx_line2, buf);
+    update_label_if_changed(s_lbl_mbx_line2, buf);
 
     /* 5. Granular LP BIST & HP Catalog Audit Matrix */
     bool lp_valid = (tel->lp_rx_count > 0);
-    set_badge_status(s_lp_badges[0], lp_valid, tel->lp_bist.rt_cpu_reg);
-    set_badge_status(s_lp_badges[1], lp_valid, tel->lp_bist.rt_cpu_csr);
-    set_badge_status(s_lp_badges[2], lp_valid, tel->lp_bist.rt_ram_march_a);
-    set_badge_status(s_lp_badges[3], lp_valid, tel->lp_bist.rt_ram_abraham);
-    set_badge_status(s_lp_badges[4], lp_valid, tel->lp_bist.rt_stack_canary);
-    set_badge_status(s_lp_badges[5], tel->lp_bist.postboot_received, tel->lp_bist.pb_flash_crc);
+    set_badge_status(s_lp_badges[0], &s_lp_badge_cols[0], lp_valid, tel->lp_bist.rt_cpu_reg);
+    set_badge_status(s_lp_badges[1], &s_lp_badge_cols[1], lp_valid, tel->lp_bist.rt_cpu_csr);
+    set_badge_status(s_lp_badges[2], &s_lp_badge_cols[2], lp_valid, tel->lp_bist.rt_ram_march_a);
+    set_badge_status(s_lp_badges[3], &s_lp_badge_cols[3], lp_valid, tel->lp_bist.rt_ram_abraham);
+    set_badge_status(s_lp_badges[4], &s_lp_badge_cols[4], lp_valid, tel->lp_bist.rt_stack_canary);
+    set_badge_status(s_lp_badges[5], &s_lp_badge_cols[5], tel->lp_bist.postboot_received, tel->lp_bist.pb_flash_crc);
 
-    set_badge_status(s_hp_badges[0], tel->hp_audit.cpu_valid, tel->hp_audit.cpu_pass);
-    set_badge_status(s_hp_badges[1], tel->hp_audit.csr_valid, tel->hp_audit.csr_pass);
+    set_badge_status(s_hp_badges[0], &s_hp_badge_cols[0], tel->hp_audit.cpu_valid, tel->hp_audit.cpu_pass);
+    set_badge_status(s_hp_badges[1], &s_hp_badge_cols[1], tel->hp_audit.csr_valid, tel->hp_audit.csr_pass);
 #ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
-    set_badge_status(s_hp_badges[2], tel->hp_audit.ram_valid, tel->hp_audit.ram_pass);
+    set_badge_status(s_hp_badges[2], &s_hp_badge_cols[2], tel->hp_audit.ram_valid, tel->hp_audit.ram_pass);
 #else
-    set_badge_status(s_hp_badges[2], (tel->lp_rx_count > 0), tel->hp_audit.qa_and_irq_ok);
+    set_badge_status(s_hp_badges[2], &s_hp_badge_cols[2], (tel->lp_rx_count > 0), tel->hp_audit.qa_and_irq_ok);
 #endif
 
     /* ======================================================================
@@ -779,11 +819,14 @@ void ui_dashboard_update(const app_telemetry_t *tel)
         qr_col = COL_INIT_BLUE;
         break;
     }
-    lv_obj_set_style_bg_color(s_qr_banner_panel, lv_color_hex(qr_col), 0);
-    lv_obj_set_style_bg_color(s_qr_status_badge, lv_color_hex(qr_col), 0);
+    if (s_qr_col_cache != qr_col) {
+        s_qr_col_cache = qr_col;
+        lv_obj_set_style_bg_color(s_qr_banner_panel, lv_color_hex(qr_col), 0);
+        lv_obj_set_style_bg_color(s_qr_status_badge, lv_color_hex(qr_col), 0);
+    }
 
     if (tel->iiot.status_msg[0] != '\0') {
-        lv_label_set_text(s_lbl_qr_status, tel->iiot.status_msg);
+        update_label_if_changed(s_lbl_qr_status, tel->iiot.status_msg);
     }
 
 #if LV_USE_QRCODE
@@ -799,12 +842,12 @@ void ui_dashboard_update(const app_telemetry_t *tel)
         snprintf(buf, sizeof(buf), "BLE:%s | PoP:%s",
                  tel->iiot.service_name,
                  (tel->iiot.pop[0] != '\0') ? tel->iiot.pop : "none");
-        lv_label_set_text(s_lbl_qr_creds, buf);
+        update_label_if_changed(s_lbl_qr_creds, buf);
     }
 
     if (tel->iiot.node_id[0] != '\0') {
         snprintf(buf, sizeof(buf), "Node:%s  < Swipe Right", tel->iiot.node_id);
-        lv_label_set_text(s_lbl_qr_node, buf);
+        update_label_if_changed(s_lbl_qr_node, buf);
     }
 
     bsp_display_unlock();

@@ -63,6 +63,11 @@ static SemaphoreHandle_t s_iiot_mutex = NULL;
 static app_iiot_telemetry_t s_iiot_info = {0};
 static bool s_nvs_initialized = false;
 static volatile bool s_rmaker_ready = false;
+static volatile bool s_wifi_connected = false;
+static int64_t s_last_wifi_retry_us = 0;
+
+/* Interval for periodic Wi-Fi reconnect watchdog when link is down (15 s) */
+#define WIFI_RECONNECT_WATCHDOG_US  (15LL * 1000000LL)
 
 /* RainMaker Device & Parameter Handles */
 static esp_rmaker_device_t *s_co2_device = NULL;
@@ -231,20 +236,22 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
             break;
         case RMAKER_MQTT_EVENT_DISCONNECTED:
             if (s_iiot_info.state != IIOT_STATE_PROVISIONING) {
-                s_iiot_info.state = IIOT_STATE_DISCONNECTED;
+                s_iiot_info.state = s_wifi_connected ? IIOT_STATE_DISCONNECTED : IIOT_STATE_WIFI_CONNECTING;
                 snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
-                         "CLOUD DISCONNECTED");
+                         s_wifi_connected ? "CLOUD RECONNECTING..." : "RECONNECTING WIFI...");
             }
-            ESP_LOGW(TAG, "Disconnected from ESP RainMaker MQTT Broker");
+            ESP_LOGW(TAG, "Disconnected from ESP RainMaker MQTT Broker (auto-reconnect active)");
             break;
         case RMAKER_EVENT_WIFI_RESET:
             s_iiot_info.provisioned = false;
+            s_wifi_connected = false;
             snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
                      "WIFI CREDENTIALS RESET");
             ESP_LOGW(TAG, "Wi-Fi credentials reset; device will reboot into BLE Provisioning");
             break;
         case RMAKER_EVENT_FACTORY_RESET:
             s_iiot_info.provisioned = false;
+            s_wifi_connected = false;
             snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
                      "FACTORY RESET...");
             ESP_LOGW(TAG, "Node reset to factory defaults");
@@ -253,15 +260,30 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
             break;
         }
     } else if (event_base == WIFI_EVENT) {
-        if (event_id == WIFI_EVENT_STA_START || event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (event_id == WIFI_EVENT_STA_START) {
+            /* Disable Wi-Fi Modem Power Save (WIFI_PS_NONE) so BIST_HD_AUDIT_RAM's
+             * 10 ms MODEM_SYSCON clock gating never shifts DTIM beacon wakeup timing. */
+            (void)esp_wifi_set_ps(WIFI_PS_NONE);
             if (s_iiot_info.provisioned && s_iiot_info.state != IIOT_STATE_CLOUD_CONNECTED) {
                 s_iiot_info.state = IIOT_STATE_WIFI_CONNECTING;
                 snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
                          "CONNECTING TO WIFI 6...");
             }
+        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            s_wifi_connected = false;
+            s_last_wifi_retry_us = esp_timer_get_time();
+            if (s_iiot_info.provisioned && s_iiot_info.state != IIOT_STATE_PROVISIONING) {
+                s_iiot_info.state = IIOT_STATE_WIFI_CONNECTING;
+                snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
+                         "RECONNECTING WIFI...");
+            }
+            ESP_LOGW(TAG, "Wi-Fi STA disconnected; auto-reconnect in progress...");
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         s_iiot_info.provisioned = true;
+        s_wifi_connected = true;
+        s_last_wifi_retry_us = esp_timer_get_time();
+        (void)esp_wifi_set_ps(WIFI_PS_NONE);
         if (s_iiot_info.state != IIOT_STATE_CLOUD_CONNECTED) {
             s_iiot_info.state = IIOT_STATE_WIFI_CONNECTING;
             snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
@@ -418,6 +440,10 @@ esp_err_t iiot_nvs_init(void)
     if (s_nvs_initialized) {
         return ESP_OK;
     }
+
+    /* Silence periodic INFO-level parameter reporting logs from esp_rmaker_param;
+     * only log warnings and errors from that module. */
+    esp_log_level_set("esp_rmaker_param", ESP_LOG_WARN);
 
     s_iiot_mutex = xSemaphoreCreateMutex();
     if (s_iiot_mutex == NULL) {
@@ -620,7 +646,8 @@ static void rmaker_init_and_net_start_task(void *arg)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "app_network_start failed: %s", esp_err_to_name(err));
     } else {
-        ESP_LOGI(TAG, "Wi-Fi network connected; RainMaker MQTT agent active");
+        (void)esp_wifi_set_ps(WIFI_PS_NONE);
+        ESP_LOGI(TAG, "Wi-Fi network connected (WIFI_PS_NONE); RainMaker MQTT agent active");
     }
 
     vTaskDelete(NULL);
@@ -662,8 +689,23 @@ void iiot_rainmaker_service(app_telemetry_t *tel)
         return;
     }
 
-    /* 2. Check if an urgent safety state transition or periodic telemetry interval occurred */
     int64_t now_us = esp_timer_get_time();
+
+    /* 2. Periodic Wi-Fi Reconnect Watchdog:
+     *    app_wifi_internal.c calls esp_wifi_connect() on WIFI_EVENT_STA_DISCONNECTED,
+     *    and esp-mqtt has auto_reconnect=true (10 s). If Wi-Fi remains disconnected
+     *    for > 15 s (e.g., esp_wifi_connect() returned busy or AP was temporarily
+     *    unreachable), re-trigger esp_wifi_connect(). */
+    if (tel->iiot.provisioned && !s_wifi_connected &&
+        tel->iiot.state != IIOT_STATE_PROVISIONING &&
+        tel->iiot.state != IIOT_STATE_CLAIMING &&
+        (now_us - s_last_wifi_retry_us) >= WIFI_RECONNECT_WATCHDOG_US) {
+        s_last_wifi_retry_us = now_us;
+        ESP_LOGW(TAG, "Wi-Fi reconnect watchdog: retrying esp_wifi_connect()...");
+        (void)esp_wifi_connect();
+    }
+
+    /* 3. Check if an urgent safety state transition or periodic telemetry interval occurred */
     bool state_changed = (tel->state != s_last_reported_state) ||
                          (tel->alarm_manual_latch_waiting != s_last_reported_latch);
     bool periodic_due  = ((now_us - s_last_report_time_us) >=
