@@ -34,8 +34,9 @@ typedef struct {
     int gpio_num;               /**< Configured GPIO pin number (default GPIO4) */
     bool commanded_energized;   /**< Commanded relay coil state (true = HIGH/energized) */
     int actual_pin_level;       /**< Physical pad level read back via gpio_get_level() */
-    bool readback_ok;           /**< true if actual_pin_level matches commanded_energized */
-    bool selftest_passed;       /**< true if post-boot I/O plausibility check passed */
+    bool readback_ok;           /**< true if actual_pin_level & feedback match commanded state */
+    bool selftest_passed;       /**< true if post-boot & runtime dark-pulse checks passed */
+    uint32_t dark_pulse_count;  /**< Total runtime 15 us dark-pulse tests executed */
 } relay_actuator_status_t;
 
 /**

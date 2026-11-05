@@ -13,6 +13,17 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
             - HIGH (1): Relay coil energized (Normal / Safe to operate)
             - LOW  (0): Relay coil de-energized (Tripped / Safe State)
 
+    config CO2_RELAY_DARK_PULSE_PERIOD_SEC
+        int "Runtime Relay Dark-Pulse Stuck-High Test Period (seconds)"
+        range 5 3600
+        default 30
+        help
+            IEC 60730-1 Table H.1 Component 7.1 (Clause H.2.16.7 / SR-13):
+            While the fail-safe relay is energized (GPIO4 = HIGH), periodically
+            drive GPIO4 LOW for 15 microseconds, verify the physical pad drops
+            to 0 (detecting any post-boot short to 3.3V VDD), and immediately
+            restore HIGH before the mechanical relay armature can move (>3 ms).
+
     config CO2_I2C_SDA_GPIO
         int "ShuttleBoard / External I2C SDA GPIO Pin"
         range 0 28
