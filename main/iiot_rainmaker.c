@@ -29,6 +29,7 @@
 #include "esp_rmaker_connectivity.h"
 #include "esp_rmaker_work_queue.h"
 #include "esp_rmaker_utils.h"
+#include "esp_netif_sntp.h"
 #include "app_network.h"
 
 #ifndef CONFIG_CO2_IIOT_REPORT_PERIOD_SEC
@@ -241,7 +242,7 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == WIFI_EVENT) {
         if (event_id == WIFI_EVENT_STA_START || event_id == WIFI_EVENT_STA_CONNECTED) {
             /* Disable Wi-Fi Modem Power Save (WIFI_PS_NONE) so BIST_HD_AUDIT_RAM's
-             * 10 ms MODEM_SYSCON clock gating never shifts DTIM beacon wakeup timing. */
+             * 10 ms WIFIMAC clock gating never causes DTIM beacon wakeup timeouts. */
             (void)esp_wifi_set_ps(WIFI_PS_NONE);
             if (s_iiot_info.provisioned && s_iiot_info.state != IIOT_STATE_CLOUD_CONNECTED) {
                 s_iiot_info.state = IIOT_STATE_WIFI_CONNECTING;
@@ -261,6 +262,12 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         s_iiot_info.provisioned = true;
         (void)esp_wifi_set_ps(WIFI_PS_NONE);
+        /* Restart SNTP polling immediately when Wi-Fi obtains an IP address.
+         * Because PROP_FLAG_TIME_SERIES parameters initialize SNTP at t=4s while
+         * Wi-Fi is still scanning, lwIP's SNTP client has already failed DNS once
+         * and entered a 15-30s exponential backoff by the time IP_EVENT_STA_GOT_IP
+         * arrives. Restarting esp_netif_sntp here resets the retry timer to 0 ms. */
+        (void)esp_netif_sntp_start();
         if (s_iiot_info.state != IIOT_STATE_CLOUD_CONNECTED) {
             s_iiot_info.state = IIOT_STATE_WIFI_CONNECTING;
             snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
@@ -634,7 +641,7 @@ static void rmaker_init_and_net_start_task(void *arg)
         ESP_LOGE(TAG, "app_network_start failed: %s", esp_err_to_name(err));
     } else {
         (void)esp_wifi_set_ps(WIFI_PS_NONE);
-        ESP_LOGI(TAG, "Wi-Fi network connected (WIFI_PS_NONE); RainMaker MQTT agent active");
+        ESP_LOGI(TAG, "Wi-Fi network started (WIFI_PS_NONE); RainMaker MQTT agent active");
     }
 
     vTaskDelete(NULL);

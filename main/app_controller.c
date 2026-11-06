@@ -136,14 +136,16 @@ static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr
      MODEM_SYSCON_CLK_ZB_APB_EN      | \
      MODEM_SYSCON_CLK_ETM_EN)
 
-/* Mask of MODEM_SYSCON_CLK_CONF1_REG Wi-Fi 6 & BLE MAC/Baseband DMA clocks */
+/* Mask of MODEM_SYSCON_CLK_CONF1_REG Wi-Fi 6 & BLE MAC DMA clocks.
+ * Note: Only gate the MAC/APB DMA clocks (WIFIMAC, WIFI_APB, BTMAC, BT_APB) that
+ * master AHB DMA transfers to HP SRAM. Do NOT gate the PHY Baseband clocks
+ * (0x1FFU clk_wifibb_* or CLK_BTBB_EN) while the RF Front-End (CLK_FE_*) is active,
+ * as halting WIFIBB mid-symbol desynchronizes 802.11ax CCA/TX state from the RF FE. */
 #define BIST_MODEM_CLK_CONF1_GATE_MASK \
     (MODEM_SYSCON_CLK_BTMAC_EN       | \
-     MODEM_SYSCON_CLK_BTBB_EN        | \
      MODEM_SYSCON_CLK_BT_APB_EN      | \
      MODEM_SYSCON_CLK_WIFI_APB_EN    | \
-     MODEM_SYSCON_CLK_WIFIMAC_EN     | \
-     0x1FFU) /* All clk_wifibb_* clocks */
+     MODEM_SYSCON_CLK_WIFIMAC_EN)
 
 IRAM_ATTR int __wrap_bist_ram_test_march_a(void)
 {

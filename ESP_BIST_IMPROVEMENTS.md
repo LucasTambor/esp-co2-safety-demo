@@ -122,13 +122,14 @@ static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr
      MODEM_SYSCON_CLK_ZB_APB_EN        | \
      MODEM_SYSCON_CLK_ETM_EN)
 
+/* Only gate MAC/APB DMA clocks (WIFIMAC, WIFI_APB, BTMAC, BT_APB) that master AHB
+ * DMA transfers to HP SRAM; keep PHY Baseband (clk_wifibb_*, CLK_BTBB_EN) and RF
+ * Front-End (CLK_FE_*) synchronized so 802.11ax CCA/TX state never locks up. */
 #define BIST_MODEM_CLK_CONF1_GATE_MASK \
     (MODEM_SYSCON_CLK_BTMAC_EN         | \
-     MODEM_SYSCON_CLK_BTBB_EN          | \
      MODEM_SYSCON_CLK_BT_APB_EN        | \
      MODEM_SYSCON_CLK_WIFI_APB_EN      | \
-     MODEM_SYSCON_CLK_WIFIMAC_EN       | \
-     0x1FFU)
+     MODEM_SYSCON_CLK_WIFIMAC_EN)
 
 IRAM_ATTR void bist_hd_platform_dma_quiesce(void)
 {
@@ -188,6 +189,21 @@ IRAM_ATTR void bist_hd_platform_dma_resume(void)
 }
 #endif
 ```
+
+### 1.5 Hardware Validation Pitfalls: `WIFIMAC` vs. `WIFIBB` Clock Gating & Wi-Fi Modem Power Save (`WIFI_PS_NONE`)
+
+During long-duration Wi-Fi 6 (`802.11ax`, 2.4 GHz & 5 GHz) + ESP RainMaker mTLS testing on `ESP32-C5` with `BIST_HD_AUDIT_RAM` executing a `10 ms` full-memory March-A every `~250 ms`, two subtle hardware interactions were uncovered that **must** be respected by any upstream `bist_hd_platform_dma_quiesce()` implementation:
+
+1. **Pitfall 1 — Gating PHY Baseband Clocks (`0x1FFU` `clk_wifibb_*` / `CLK_BTBB_EN`) While RF Front-End (`CLK_FE_*`) Is Active Causes TX Queue Lockup**:
+   - **Symptom**: After ~60–80 seconds of active Wi-Fi traffic with `WIFI_PS_NONE`, outbound TCP/TLS writes (`mqtt_client`) and UDP DNS queries (`getaddrinfo()`) begin failing with `errno = 119` (`EINPROGRESS` poll write timeout) and `202` (`EAI_FAIL`), even though `WIFI_EVENT_STA_DISCONNECTED` never fires and RX beacons continue to arrive.
+   - **Root Cause**: In `MODEM_SYSCON_CLK_CONF1_REG` (`components/soc/esp32c5/include/modem/modem_syscon_reg.h:420-550`), only **`MODEM_SYSCON_CLK_WIFIMAC_EN` (`BIT(9)`)**, **`MODEM_SYSCON_CLK_WIFI_APB_EN` (`BIT(10)`)**, **`MODEM_SYSCON_CLK_BTMAC_EN` (`BIT(18)`)**, and **`MODEM_SYSCON_CLK_BT_APB_EN` (`BIT(16)`)** clock the MAC DMA engines that master AHB read/write transactions to internal HP SRAM (`0x40800000..0x4085FFFF`).
+   - Bits `0..8` (`0x1FFU`, `clk_wifibb_22m/40m/44m/80m/40x/80x/40x1/80x1/160x1_en`) and `BIT(17)` (`clk_btbb_en`) clock the **PHY Baseband OFDM/HE signal processor**, which sits between the RF Front-End (`CLK_FE_ADC_EN` / `CLK_FE_DAC_EN`, bits `11..15`, `19..21`) and the MAC internal FIFO—the baseband has **no** DMA bus master port to HP SRAM.
+   - Halting `clk_wifibb_*` for `10 ms` while `CLK_FE_*` remains clocked desynchronizes the 802.11ax Baseband Clear Channel Assessment (CCA) / TX state machine from the RF Front-End, permanently wedging the Wi-Fi hardware TX queue until the interface is reset.
+   - **Rule**: `BIST_MODEM_CLK_CONF1_GATE_MASK` **must only gate the MAC/APB DMA clocks** (`MODEM_SYSCON_CLK_BTMAC_EN | MODEM_SYSCON_CLK_BT_APB_EN | MODEM_SYSCON_CLK_WIFI_APB_EN | MODEM_SYSCON_CLK_WIFIMAC_EN`) and **never** gate `clk_wifibb_*` (`0x1FFU`) or `MODEM_SYSCON_CLK_BTBB_EN`.
+
+2. **Pitfall 2 — `WIFI_PS_MIN_MODEM` DTIM Beacon Timeouts Across Periodic `10 ms` IRQ/MAC-Clock Masking Windows**:
+   - **Symptom**: When `WIFI_PS_MIN_MODEM` (`pm type: 1`) is active, the radio sleeps for ~85% of the time and wakes up only for a narrow window every `102.4 ms` (`DTIM = 1`) to receive the AP beacon. After ~7–8 minutes (`t = 460.8 s`), repeated overlaps between the `10 ms` `BIST_HD_AUDIT_RAM` critical section (`mstatus.MIE = 0` + `WIFIMAC` clock gated) and the narrow DTIM beacon window cause `wifi:bcn_timeout,ap_probe_send_start` followed by a temporary disassociation (`state: run -> init (0xc800)`), aborting open TLS sockets with `errno = 113` (`ECONNABORTED`).
+   - **Rule**: When full-span `BIST_HD_AUDIT_RAM` (`~10 ms` lock window) is used alongside active Wi-Fi STA connectivity (until `IMP-4` windowed `< 1 ms` slicing is implemented upstream), applications should disable Wi-Fi modem power-save via `esp_wifi_set_ps(WIFI_PS_NONE)` and `CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n` while using the MAC-only `BIST_MODEM_CLK_CONF1_GATE_MASK` above.
 
 ---
 
@@ -465,5 +481,3 @@ However, **`ESP32-C5` and `ESP32-C6` provide two complementary hardware protecti
    - **Via Locked HP RISC-V `PMP` Entries (`PMP_L = 1` in `pmpcfg`, Enforced Even in `M-mode`)**:
      - Unlike `TEE_M0_MODE_CTRL_REG`, a RISC-V Physical Memory Protection (`PMP`) entry with the **Lock bit (`PMP_L = BIT(7)`)** set is enforced by the HP CPU hardware **even when the HP CPU runs in Machine Mode (`M-mode`)**, and cannot be unlocked or modified by `M-mode` software until the HP CPU is reset.
      - If the HP CPU attempts to write to a `PMP_L | PMP_R` (read-only locked) region covering LP SRAM (`0x50000000..0x50003FFF` outside the mailbox struct) or `LP_WDT` / `LPPERI` (`0x600B1C00..0x600B2BFF`), the instruction is **aborted inside the HP CPU load/store unit before ever reaching the bus**, immediately raising a synchronous **`Store/AMO access fault` (`mcause = 7`)** into the ESP-IDF panic handler, while the LP Safety Companion and `LP_WDT` continue running undisturbed!
-
-
