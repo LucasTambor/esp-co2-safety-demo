@@ -20,13 +20,11 @@
 #include "bist_hd_protocol.h"
 #ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
 #include "esp_attr.h"
-#include "soc/soc.h"
-#include "soc/pcr_reg.h"
-#include "soc/spi_reg.h"
-#include "soc/sha_reg.h"
-#include "soc/aes_reg.h"
-#include "modem/reg_base.h"
-#include "modem/modem_syscon_reg.h"
+#include "esp_heap_caps.h"
+#include "bist_esp_types.h"
+#if CONFIG_ESP_SYSTEM_HW_STACK_GUARD
+#include "esp_private/hw_stack_guard.h"
+#endif
 #endif
 
 #ifndef CONFIG_CO2_WARNING_THRESHOLD_PPM
@@ -95,122 +93,184 @@ static bool verify_safety_shadow(void)
 
 #ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
 /*
- * Full-Memory HP RAM March-A Hardware DMA Clock-Gating Wrapper ([ISS-023])
+ * Per-partition HP March A stand-in for IMP-4.
  *
- * Why this is required for safety-critical full-memory March-A on ESP32-C5:
- *  - BIST_HD_AUDIT_RAM marches the entire internal SRAM heap (_heap_start to
- *    ORIGIN(sram_seg) + LENGTH(sram_seg)) with CPU interrupts masked.
- *  - However, masking CPU interrupts (mstatus.MIE = 0) does NOT pause hardware
- *    DMA masters (Wi-Fi 6 MAC/BB DMA, BLE Baseband Link-Layer DMA, and AHB GDMA
- *    for SPI2 LCD / I2S0 Speaker / UHCI / AES / SHA), whose descriptor rings
- *    and RX/TX buffers reside in internal SRAM (_heap_start.._end).
- *  - By intercepting bist_ram_test_march_a() via -Wl,--wrap=bist_ram_test_march_a
- *    and gating the MODEM_SYSCON and PCR GDMA clock-enable bits while leaving
- *    reset bits untouched, all hardware DMA state machines freeze in place
- *    during the March-A test and resume transparently once all RAM chunks are
- *    restored.
- *  - Saved register values are stored in .dram0.safe_ram (below _heap_start)
- *    so they are never overwritten while the stack and heap are marched.
+ * bist_hd_audit_handle_diag() calls this with the scheduler suspended and
+ * maskable interrupts already off, and __real_bist_ram_test_march_a() would
+ * walk the whole span before returning. This wrapper marches free heap
+ * blocks only, in CONFIG_ESP_BIST_HD_RAM_PARTITION_SIZE slices, on a
+ * .dram0.safe_ram stack. In-use blocks stay with their owner. Wi-Fi RX/TX
+ * is an in-use internal DMA allocation, and gating CLK_WIFIMAC_EN to march
+ * it makes the STA miss beacons until bcn_timeout.
+ *
+ * irq_lock() stops the hardware stack guard. The wrapper stops it again
+ * before moving SP, because a previous gap's context switch arms it on
+ * the task stack and that interrupt is not masked by
+ * portDISABLE_INTERRUPTS(). After the march, the agent priority drops
+ * below the Wi-Fi task so that task can drain, then the lock is restored
+ * for irq_unlock().
  */
-extern int __real_bist_ram_test_march_a(void);
+#ifdef CONFIG_ESP_BIST_HD_RAM_PARTITION_SIZE
+#define DEMO_RAM_CHUNK_WORDS CONFIG_ESP_BIST_HD_RAM_PARTITION_SIZE
+#else
+#define DEMO_RAM_CHUNK_WORDS 512
+#endif
+#define DEMO_MARCH_STACK_SIZE 256
 
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf1;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_fo;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_gdma_conf;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_spi2_clkm;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_i2s_tx_clkm;
+extern uint32_t _bist_hp_ram_start;
+extern uint32_t _bist_hp_ram_end;
 
-/* Mask of MODEM_SYSCON_CLK_CONF_REG DMA-capable clocks to gate during March-A
- * (Data Dump, Modem Sec ECB/CCM/BAH/APB, Zigbee MAC/APB, ETM).
- * Note: BIT(30) (CLK_BLE_TIMER_EN) is intentionally kept running so the BLE
- * sleep/link timer maintains accurate time across the march window. */
-#define BIST_MODEM_CLK_CONF_GATE_MASK  \
-    (MODEM_SYSCON_CLK_DATA_DUMP_EN   | \
-     MODEM_SYSCON_CLK_MODEM_SEC_EN   | \
-     MODEM_SYSCON_CLK_MODEM_SEC_APB_EN | \
-     MODEM_SYSCON_CLK_MODEM_SEC_BAH_EN | \
-     MODEM_SYSCON_CLK_MODEM_SEC_CCM_EN | \
-     MODEM_SYSCON_CLK_MODEM_SEC_ECB_EN | \
-     MODEM_SYSCON_CLK_ZBMAC_EN       | \
-     MODEM_SYSCON_CLK_ZB_APB_EN      | \
-     MODEM_SYSCON_CLK_ETM_EN)
+static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_chunk_backup[DEMO_RAM_CHUNK_WORDS];
+static volatile size_t __attribute__((section(".dram0.safe_ram"))) s_chunk_offset;
+static volatile size_t __attribute__((section(".dram0.safe_ram"))) s_chunk_words;
+static volatile int __attribute__((section(".dram0.safe_ram"))) s_march_rc;
+static uint8_t __attribute__((section(".dram0.safe_ram"), aligned(16))) s_march_stack[DEMO_MARCH_STACK_SIZE];
 
-/* Mask of MODEM_SYSCON_CLK_CONF1_REG Wi-Fi 6 & BLE MAC DMA clocks.
- * Note: Only gate the MAC/APB DMA clocks (WIFIMAC, WIFI_APB, BTMAC, BT_APB) that
- * master AHB DMA transfers to HP SRAM. Do NOT gate the PHY Baseband clocks
- * (0x1FFU clk_wifibb_* or CLK_BTBB_EN) while the RF Front-End (CLK_FE_*) is active,
- * as halting WIFIBB mid-symbol desynchronizes 802.11ax CCA/TX state from the RF FE. */
-#define BIST_MODEM_CLK_CONF1_GATE_MASK \
-    (MODEM_SYSCON_CLK_BTMAC_EN       | \
-     MODEM_SYSCON_CLK_BT_APB_EN      | \
-     MODEM_SYSCON_CLK_WIFI_APB_EN    | \
-     MODEM_SYSCON_CLK_WIFIMAC_EN)
+/* Caller already holds vTaskSuspendAll() once and a masked interrupt
+ * threshold. The agent (priority 24) sits above the Wi-Fi task (23), so
+ * xTaskResumeAll() alone never runs it. Park two steps down, let that
+ * task drain, then take the lock back. */
+static void open_transaction_gap(void)
+{
+    UBaseType_t prio = uxTaskPriorityGet(NULL);
+    UBaseType_t park = (prio > 2U) ? (prio - 2U) : 0U;
+
+    portENABLE_INTERRUPTS();
+    (void)xTaskResumeAll();
+    vTaskPrioritySet(NULL, park);
+    vTaskPrioritySet(NULL, prio);
+    vTaskSuspendAll();
+    portDISABLE_INTERRUPTS();
+}
+
+/* March A, same three steps as march_a_impl(), for the one partition
+ * selected by s_chunk_offset / s_chunk_words. Runs on s_march_stack. */
+static int __attribute__((noinline)) march_one_chunk(void)
+{
+    volatile uint32_t *start = (volatile uint32_t *)&_bist_hp_ram_start;
+    size_t off = s_chunk_offset;
+    size_t n = s_chunk_words;
+    bool passed = true;
+
+    for (size_t i = 0; i < n; i++) {
+        s_chunk_backup[i] = start[off + i];
+    }
+    for (size_t i = 0; i < n; i++) {
+        start[off + i] = 0U;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (start[off + i] != 0U) {
+            passed = false;
+            goto restore;
+        }
+        start[off + i] = 0xFFFFFFFFU;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (start[off + i] != 0xFFFFFFFFU) {
+            passed = false;
+            goto restore;
+        }
+    }
+restore:
+    for (size_t i = 0; i < n; i++) {
+        start[off + i] = s_chunk_backup[i];
+    }
+    return passed ? (int)BIST_ESP_OK : (int)BIST_ESP_RAM_TEST_ERR;
+}
+
+static int run_chunk_on_safe_stack(void)
+{
+    int result;
+    uint8_t *safe_sp = s_march_stack + DEMO_MARCH_STACK_SIZE;
+
+#if CONFIG_ESP_SYSTEM_HW_STACK_GUARD
+    /* s_march_stack is outside the task stack bounds. The guard interrupt
+     * is not masked by portDISABLE_INTERRUPTS(), and a previous gap's
+     * context switch may have armed the monitor. Stop it before moving SP.
+     * irq_unlock() arms it again on the task stack. */
+    esp_hw_stack_guard_monitor_stop();
+#endif
+
+    __asm__ volatile(
+        "mv   t0, sp\n"
+        "mv   sp, %[stk]\n"
+        "addi sp, sp, -16\n"
+        "sw   t0, 4(sp)\n"
+        "sw   ra, 0(sp)\n"
+        "jalr ra, 0(%[func])\n"
+        "mv   %[ret], a0\n"
+        "lw   ra, 0(sp)\n"
+        "lw   t0, 4(sp)\n"
+        "mv   sp, t0\n"
+        : [ret] "=r"(result)
+        : [stk] "r"(safe_sp), [func] "r"(march_one_chunk)
+        : "t0", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+          "t1", "t2", "t3", "t4", "t5", "t6", "ra", "memory");
+
+    return result;
+}
+
+/* Heap lock is held by heap_caps_walk(). March the free payload only.
+ * Do not enable interrupts here: an allocator on the other side of the
+ * same lock would spin. */
+static bool march_free_block(walker_heap_into_t heap_info,
+                             walker_block_info_t block_info,
+                             void *user_data)
+{
+    (void)heap_info;
+    (void)user_data;
+
+    if (s_march_rc != (int)BIST_ESP_OK) {
+        return false;
+    }
+    if (block_info.used || block_info.ptr == NULL || block_info.size < sizeof(uint32_t)) {
+        return true;
+    }
+
+    uintptr_t span_lo = (uintptr_t)&_bist_hp_ram_start;
+    uintptr_t span_hi = (uintptr_t)&_bist_hp_ram_end;
+    uintptr_t lo = (uintptr_t)block_info.ptr;
+    uintptr_t hi = lo + block_info.size;
+
+    if (lo < span_lo) {
+        lo = span_lo;
+    }
+    if (hi > span_hi) {
+        hi = span_hi;
+    }
+    lo = (lo + (sizeof(uint32_t) - 1U)) & ~(sizeof(uint32_t) - 1U);
+    hi &= ~(sizeof(uint32_t) - 1U);
+    if (lo >= hi) {
+        return true;
+    }
+
+    size_t offset = (lo - span_lo) / sizeof(uint32_t);
+    size_t words = (hi - lo) / sizeof(uint32_t);
+
+    while (words > 0U) {
+        size_t chunk = DEMO_RAM_CHUNK_WORDS;
+
+        if (chunk > words) {
+            chunk = words;
+        }
+        s_chunk_offset = offset;
+        s_chunk_words = chunk;
+        s_march_rc = run_chunk_on_safe_stack();
+        if (s_march_rc != (int)BIST_ESP_OK) {
+            return false;
+        }
+        offset += chunk;
+        words -= chunk;
+    }
+    return true;
+}
 
 IRAM_ATTR int __wrap_bist_ram_test_march_a(void)
 {
-    /* 0. Wait (< 1 ms) for any in-flight burst DMA transaction (SPI2 LCD,
-     *    SHA-DMA, or AES-DMA) to complete before gating clocks and marching SRAM.
-     *    Note 1: Do NOT wait on I2S0 PDM TX's circular GDMA ring (bsp_audio_init
-     *    keeps an I2S TX GDMA channel parked=0 continuously for zero-pop audio)
-     *    — I2S TX is safely frozen in place via PCR_I2S_TX_CLKM_EN below.
-     *    Note 2: Check PCR_SHA_CLK_EN / PCR_AES_CLK_EN before reading SHA_BUSY_REG /
-     *    AES_STATE_REG so we never read an unclocked peripheral register. */
-    uint32_t hw_wait_guard = 250000U;
-    while (--hw_wait_guard > 0U) {
-        bool spi_busy = ((REG_READ(PCR_SPI2_CONF_REG) & PCR_SPI2_CLK_EN) != 0U) &&
-                        ((REG_READ(SPI_CMD_REG(2)) & SPI_USR) != 0U);
-        bool sha_busy = ((REG_READ(PCR_SHA_CONF_REG) & PCR_SHA_CLK_EN) != 0U) &&
-                        (REG_READ(SHA_BUSY_REG) != 0U);
-        bool aes_busy = ((REG_READ(PCR_AES_CONF_REG) & PCR_AES_CLK_EN) != 0U) &&
-                        ((REG_READ(AES_STATE_REG) & AES_STATE) == 1U);
-        if (!spi_busy && !sha_busy && !aes_busy) {
-            break;
-        }
-        __asm__ volatile("nop");
-    }
-
-    /* 1. Save current peripheral & modem DMA clock-gate registers in .dram0.safe_ram */
-    s_saved_pcr_gdma_conf   = REG_READ(PCR_GDMA_CONF_REG);
-    s_saved_pcr_spi2_clkm   = REG_READ(PCR_SPI2_CLKM_CONF_REG);
-    s_saved_pcr_i2s_tx_clkm = REG_READ(PCR_I2S_TX_CLKM_CONF_REG);
-    s_saved_modem_clk_fo    = REG_READ(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG);
-    s_saved_modem_clk_conf  = REG_READ(MODEM_SYSCON_CLK_CONF_REG);
-    s_saved_modem_clk_conf1 = REG_READ(MODEM_SYSCON_CLK_CONF1_REG);
-
-    /* 2. Freeze Wi-Fi 6 MAC/BB DMA, BLE MAC/BB DMA, and AHB GDMA clocks */
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG, 0U);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF1_REG,
-              s_saved_modem_clk_conf1 & ~BIST_MODEM_CLK_CONF1_GATE_MASK);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,
-              s_saved_modem_clk_conf & ~BIST_MODEM_CLK_CONF_GATE_MASK);
-
-    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm   & ~PCR_SPI2_CLKM_EN);
-    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm & ~PCR_I2S_TX_CLKM_EN);
-    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf   & ~PCR_GDMA_CLK_EN);
-
-    /* Ensure all in-flight AHB/bus transactions drain before touching SRAM */
-    __asm__ volatile("fence iorw, iorw\n"
-                     "nop\n"
-                     "nop\n"
-                     "nop\n"
-                     "nop\n" ::: "memory");
-
-    /* 3. Execute full-memory HP March-A (_heap_start .. sram_seg_end) */
-    int ret = __real_bist_ram_test_march_a();
-
-    /* 4. Memory barrier + restore all peripheral & modem DMA clocks */
-    __asm__ volatile("fence iorw, iorw" ::: "memory");
-
-    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf);
-    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm);
-    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm);
-
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,          s_saved_modem_clk_conf);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF1_REG,         s_saved_modem_clk_conf1);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG, s_saved_modem_clk_fo);
-
-    return ret;
+    s_march_rc = (int)BIST_ESP_OK;
+    heap_caps_walk(MALLOC_CAP_INTERNAL, march_free_block, NULL);
+    open_transaction_gap();
+    return s_march_rc;
 }
 #endif /* CONFIG_ESP_BIST_HD_AUDIT_RAM */
 
