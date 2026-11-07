@@ -31,6 +31,12 @@ static const char *TAG = "ui_dash";
 #define UI_REFRESH_INTERVAL_MS  200U
 #define UI_LOCK_TIMEOUT_MS      5U
 
+/* The SensairShuttle backlight is tied to the LCD power rail, so brightness
+ * is a full-screen black overlay rather than a PWM. Idle touch time comes
+ * from LVGL. A CO2 alarm or peripheral fault forces full brightness. */
+#define UI_SCREEN_DIM_IDLE_MS   30000U
+#define UI_SCREEN_DIM_OPA       LV_OPA_70
+
 /* Dedicated Audible Buzzer Task Configuration (using bsp_audio.c):
  * Streams continuous 44.1 kHz 16-bit mono PCM buffers to the I2S PDM TX DMA
  * driver during the "ON" phase of each alarm beep and disables the PA during
@@ -65,6 +71,8 @@ static int16_t s_buzzer_tone_pcm[BUZZER_CHUNK_SAMPLES];
 static int16_t s_buzzer_silence_pcm[BUZZER_CHUNK_SAMPLES];
 static lv_display_t *s_disp = NULL;
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
+static lv_obj_t *s_dim_overlay = NULL;
+static bool s_screen_dimmed = false;
 
 /* Root 2-Screen Horizontal Tileview (Tile 0: Main Dashboard, Tile 1: RainMaker QR) */
 static lv_obj_t *s_tileview = NULL;
@@ -555,6 +563,22 @@ static void build_dashboard_widgets(void)
 
     build_screen1_main_dashboard(s_tile_main);
     build_screen2_rainmaker_qr(s_tile_qr);
+
+    /* Covers both tiles. Not clickable, so a touch still reaches the
+     * tileview and restarts LVGL's idle timer. Hidden until the idle
+     * timeout dims the panel. */
+    s_dim_overlay = lv_obj_create(scr);
+    lv_obj_set_pos(s_dim_overlay, 0, 0);
+    lv_obj_set_size(s_dim_overlay, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_bg_color(s_dim_overlay, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_dim_overlay, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_dim_overlay, 0, 0);
+    lv_obj_set_style_radius(s_dim_overlay, 0, 0);
+    lv_obj_set_style_pad_all(s_dim_overlay, 0, 0);
+    lv_obj_set_clickable(s_dim_overlay, false);
+    lv_obj_set_scrollable(s_dim_overlay, false);
+    lv_obj_set_hidden(s_dim_overlay, true);
+    lv_obj_move_foreground(s_dim_overlay);
 }
 
 static void update_rgb_led(app_state_t state)
@@ -594,6 +618,39 @@ static void update_rgb_led(app_state_t state)
     }
 
     s_last_led_state = state;
+}
+
+static void screen_dim_service(bool alarm)
+{
+    if (s_dim_overlay == NULL || s_disp == NULL) {
+        return;
+    }
+
+    /* Keep the idle timer at zero for the whole alarm so the panel stays
+     * bright, then gets a fresh idle window after the alarm clears. */
+    if (alarm) {
+        lv_display_trigger_activity(s_disp);
+    }
+
+    bool want_dim = !alarm &&
+                    (lv_display_get_inactive_time(s_disp) >= UI_SCREEN_DIM_IDLE_MS);
+    if (want_dim == s_screen_dimmed) {
+        return;
+    }
+
+    if (!bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
+        return;
+    }
+
+    if (want_dim) {
+        lv_obj_set_style_bg_opa(s_dim_overlay, UI_SCREEN_DIM_OPA, 0);
+        lv_obj_set_hidden(s_dim_overlay, false);
+    } else {
+        lv_obj_set_hidden(s_dim_overlay, true);
+    }
+    s_screen_dimmed = want_dim;
+    bsp_display_unlock();
+    ESP_LOGI(TAG, "LCD %s", want_dim ? "dimmed" : "full brightness");
 }
 
 esp_err_t ui_dashboard_init(void)
@@ -692,6 +749,10 @@ void ui_dashboard_update(const app_telemetry_t *tel)
 
     update_rgb_led(tel->state);
     update_buzzer_state(tel->state);
+
+    bool screen_alarm = (tel->state == APP_STATE_CO2_ALARM ||
+                         tel->state == APP_STATE_PERIPH_FAULT);
+    screen_dim_service(screen_alarm);
 
     bool state_urgent = (tel->state == APP_STATE_PERIPH_FAULT || tel->sensor.sample_updated);
     if (!state_urgent && ((now_us - s_last_ui_update_us) < ((int64_t)UI_REFRESH_INTERVAL_MS * 1000LL))) {
