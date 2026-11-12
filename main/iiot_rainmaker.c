@@ -5,6 +5,7 @@
  */
 
 #include "iiot_rainmaker.h"
+#include "event_log.h"
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
@@ -228,12 +229,14 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
             s_iiot_info.provisioned = false;
             snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
                      "WIFI CREDENTIALS RESET");
+            event_log_record_reboot(EVENT_REBOOT_WIFI_RESET);
             ESP_LOGW(TAG, "Wi-Fi credentials reset; device will reboot into BLE Provisioning");
             break;
         case RMAKER_EVENT_FACTORY_RESET:
             s_iiot_info.provisioned = false;
             snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
                      "FACTORY RESET...");
+            event_log_record_reboot(EVENT_REBOOT_FACTORY_RESET);
             ESP_LOGW(TAG, "Node reset to factory defaults");
             break;
         default:
@@ -593,6 +596,10 @@ static void rmaker_init_and_net_start_task(void *arg)
     esp_rmaker_param_add_ui_type(s_param_ack_alarm, ESP_RMAKER_UI_TOGGLE);
     esp_rmaker_device_add_param(s_co2_device, s_param_ack_alarm);
 
+    /* Seed the event log baseline while persisted NVS thresholds are restored
+     * (ESP_RMAKER_REQ_SRC_INIT) so a reboot does not log a false PARAM change. */
+    event_log_begin_param_restore();
+
     s_param_alarm_thresh = esp_rmaker_param_create(PARAM_ALARM_THRESH, NULL,
                                                    esp_rmaker_int(CONFIG_CO2_ALARM_THRESHOLD_PPM),
                                                    PROP_FLAG_READ | PROP_FLAG_WRITE | PROP_FLAG_PERSIST);
@@ -608,6 +615,25 @@ static void rmaker_init_and_net_start_task(void *arg)
     esp_rmaker_param_add_bounds(s_param_warn_thresh,
                                 esp_rmaker_int(500), esp_rmaker_int(4000), esp_rmaker_int(50));
     esp_rmaker_device_add_param(s_co2_device, s_param_warn_thresh);
+
+    {
+        uint16_t init_warn  = 0U;
+        uint16_t init_alarm = 0U;
+        uint16_t active_warn  = (uint16_t)CONFIG_CO2_WARNING_THRESHOLD_PPM;
+        uint16_t active_alarm = (uint16_t)CONFIG_CO2_ALARM_THRESHOLD_PPM;
+        esp_rmaker_param_val_t *w_val = esp_rmaker_param_get_val(s_param_warn_thresh);
+        esp_rmaker_param_val_t *a_val = esp_rmaker_param_get_val(s_param_alarm_thresh);
+        if (w_val != NULL && w_val->val.i > 0) {
+            init_warn = (uint16_t)w_val->val.i;
+        }
+        if (a_val != NULL && a_val->val.i > 0) {
+            init_alarm = (uint16_t)a_val->val.i;
+        }
+        if (init_warn != active_warn || init_alarm != active_alarm) {
+            (void)app_controller_set_thresholds(init_warn, init_alarm, &active_warn, &active_alarm);
+        }
+        event_log_end_param_restore(active_warn, active_alarm);
+    }
 
     ESP_ERROR_CHECK(esp_rmaker_node_add_device(node, s_co2_device));
 

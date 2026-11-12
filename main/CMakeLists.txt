@@ -6,6 +6,7 @@ set(app_sources
     "relay_actuator.c"
     "co2_sensor.c"
     "app_controller.c"
+    "event_log.c"
     "iiot_rainmaker.c"
     "ui_dashboard.c"
 )

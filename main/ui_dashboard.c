@@ -5,6 +5,7 @@
  */
 
 #include "ui_dashboard.h"
+#include "event_log.h"
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
@@ -74,8 +75,12 @@ static esp_lcd_touch_handle_t s_touch_handle = NULL;
 static lv_obj_t *s_dim_overlay = NULL;
 static bool s_screen_dimmed = false;
 
-/* Root 2-Screen Horizontal Tileview (Tile 0: Main Dashboard, Tile 1: RainMaker QR) */
+/* Root 3-Screen Horizontal Tileview:
+ *  - Tile (0, 0): System Event Log (swipe left -> Main Dashboard)
+ *  - Tile (1, 0): Main Safety Dashboard (swipe right -> Event Log, swipe left -> RainMaker QR)
+ *  - Tile (2, 0): RainMaker QR Code & Provisioning Status (swipe right -> Main Dashboard) */
 static lv_obj_t *s_tileview = NULL;
+static lv_obj_t *s_tile_log = NULL;
 static lv_obj_t *s_tile_main = NULL;
 static lv_obj_t *s_tile_qr = NULL;
 
@@ -117,6 +122,18 @@ static lv_obj_t *s_qr_widget = NULL;
 static lv_obj_t *s_lbl_qr_creds = NULL;
 static lv_obj_t *s_lbl_qr_node = NULL;
 static char s_last_qr_payload[160] = {0};
+
+/* Screen 3 (System Event Log) LVGL Widget Handles */
+static lv_obj_t *s_log_banner_panel = NULL;
+static lv_obj_t *s_lbl_log_banner = NULL;
+static lv_obj_t *s_log_list = NULL;
+static lv_obj_t *s_log_labels[EVENT_LOG_CAPACITY] = {NULL};
+static uint32_t s_log_label_cols[EVENT_LOG_CAPACITY] = {0};
+static bool s_log_label_hidden[EVENT_LOG_CAPACITY] = {false};
+static lv_obj_t *s_lbl_log_empty = NULL;
+static bool s_log_empty_hidden = false;
+static uint32_t s_log_banner_col_cache = 0;
+static uint32_t s_last_log_gen = 0;
 
 static void buzzer_audio_task(void *arg)
 {
@@ -533,6 +550,116 @@ static void build_screen2_rainmaker_qr(lv_obj_t *parent)
     lv_obj_align(s_lbl_qr_node, LV_ALIGN_BOTTOM_MID, 0, -2);
 }
 
+static void on_clear_log_clicked(lv_event_t *e)
+{
+    (void)e;
+    ESP_LOGI(TAG, "Clear Log button pressed");
+    event_log_clear();
+
+    /* Immediately clear widgets on the current LVGL frame (caller holds LVGL lock) */
+    if (s_lbl_log_empty != NULL && s_log_empty_hidden) {
+        lv_obj_set_hidden(s_lbl_log_empty, false);
+        s_log_empty_hidden = false;
+    }
+    for (size_t i = 0; i < EVENT_LOG_CAPACITY; i++) {
+        if (s_log_labels[i] != NULL) {
+            update_label_if_changed(s_log_labels[i], "");
+            if (!s_log_label_hidden[i]) {
+                lv_obj_set_hidden(s_log_labels[i], true);
+                s_log_label_hidden[i] = true;
+            }
+        }
+    }
+    if (s_log_list != NULL) {
+        lv_obj_scroll_to_y(s_log_list, 0, LV_ANIM_OFF);
+    }
+    s_last_log_gen = event_log_get_generation();
+}
+
+static void build_screen3_event_log(lv_obj_t *parent)
+{
+    /* 1. Top Banner (y=0..30, 240x30) */
+    s_log_banner_panel = lv_obj_create(parent);
+    lv_obj_set_pos(s_log_banner_panel, 0, 0);
+    lv_obj_set_size(s_log_banner_panel, BSP_LCD_H_RES, 30);
+    lv_obj_set_style_bg_color(s_log_banner_panel, lv_color_hex(COL_INIT_BLUE), 0);
+    lv_obj_set_style_bg_opa(s_log_banner_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_log_banner_panel, 0, 0);
+    lv_obj_set_style_radius(s_log_banner_panel, 0, 0);
+    lv_obj_set_style_pad_all(s_log_banner_panel, 4, 0);
+    lv_obj_set_scrollable(s_log_banner_panel, false);
+    s_log_banner_col_cache = COL_INIT_BLUE;
+
+    s_lbl_log_banner = lv_label_create(s_log_banner_panel);
+    lv_label_set_text(s_lbl_log_banner, "SYSTEM LOG");
+    lv_obj_set_style_text_color(s_lbl_log_banner, lv_color_hex(COL_TEXT_PRIMARY), 0);
+    lv_obj_center(s_lbl_log_banner);
+
+    /* 2. Scrollable 32-Slot Event List Card (y=34..248, 232x214) */
+    s_log_list = lv_obj_create(parent);
+    lv_obj_set_pos(s_log_list, 4, 34);
+    lv_obj_set_size(s_log_list, 232, 214);
+    lv_obj_set_style_bg_color(s_log_list, lv_color_hex(COL_CARD_BG), 0);
+    lv_obj_set_style_bg_opa(s_log_list, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_log_list, lv_color_hex(COL_CARD_BORDER), 0);
+    lv_obj_set_style_border_width(s_log_list, 1, 0);
+    lv_obj_set_style_radius(s_log_list, 6, 0);
+    lv_obj_set_style_pad_all(s_log_list, 5, 0);
+    lv_obj_set_style_pad_row(s_log_list, 3, 0);
+    lv_obj_set_flex_flow(s_log_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollable(s_log_list, true);
+    lv_obj_set_scroll_dir(s_log_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_log_list, LV_SCROLLBAR_MODE_AUTO);
+
+    s_lbl_log_empty = lv_label_create(s_log_list);
+    lv_obj_set_width(s_lbl_log_empty, 218);
+    lv_label_set_text(s_lbl_log_empty, "No events logged");
+    lv_obj_set_style_text_color(s_lbl_log_empty, lv_color_hex(COL_TEXT_MUTED), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(s_lbl_log_empty, &lv_font_montserrat_12, 0);
+#endif
+    s_log_empty_hidden = false;
+
+    for (size_t i = 0; i < EVENT_LOG_CAPACITY; i++) {
+        lv_obj_t *lbl = lv_label_create(s_log_list);
+        lv_obj_set_width(lbl, 218);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+        lv_label_set_text(lbl, "");
+        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_TEXT_MUTED), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+#endif
+        lv_obj_set_hidden(lbl, true);
+        s_log_labels[i]       = lbl;
+        s_log_label_cols[i]   = COL_TEXT_MUTED;
+        s_log_label_hidden[i] = true;
+    }
+
+    /* 3. Clear Log Touch Button (y=252..280, full card width) */
+    lv_obj_t *btn_clear = lv_obj_create(parent);
+    lv_obj_set_pos(btn_clear, 4, 252);
+    lv_obj_set_size(btn_clear, 232, 28);
+    lv_obj_set_style_bg_color(btn_clear, lv_color_hex(COL_CARD_BG), 0);
+    lv_obj_set_style_bg_color(btn_clear, lv_color_hex(COL_ALARM_RED), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(btn_clear, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(btn_clear, lv_color_hex(COL_ALARM_RED), 0);
+    lv_obj_set_style_border_width(btn_clear, 1, 0);
+    lv_obj_set_style_radius(btn_clear, 6, 0);
+    lv_obj_set_style_pad_all(btn_clear, 2, 0);
+    lv_obj_set_scrollable(btn_clear, false);
+    lv_obj_set_clickable(btn_clear, true);
+    lv_obj_set_ext_click_area(btn_clear, 6);
+    lv_obj_add_event_cb(btn_clear, on_clear_log_clicked, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_clear = lv_label_create(btn_clear);
+    lv_label_set_text(lbl_clear, "CLEAR LOG");
+    lv_obj_set_style_text_color(lbl_clear, lv_color_hex(COL_TEXT_PRIMARY), 0);
+#if CONFIG_LV_FONT_MONTSERRAT_12
+    lv_obj_set_style_text_font(lbl_clear, &lv_font_montserrat_12, 0);
+#endif
+    lv_obj_center(lbl_clear);
+}
+
 static void build_dashboard_widgets(void)
 {
     lv_obj_t *scr = lv_screen_active();
@@ -540,9 +667,10 @@ static void build_dashboard_widgets(void)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_scrollable(scr, false);
 
-    /* Create horizontal 2-tile container (240x284):
-     * - Tile (0, 0): Main IEC 60730 Safety Dashboard (swipe left -> Tile 1)
-     * - Tile (1, 0): ESP RainMaker QR Code & Provisioning Status (swipe right -> Tile 0) */
+    /* Create horizontal 3-tile container (240x284):
+     * - Tile (0, 0): System Event Log (swipe left -> Tile 1)
+     * - Tile (1, 0): Main IEC 60730 Safety Dashboard (swipe right -> Tile 0, swipe left -> Tile 2)
+     * - Tile (2, 0): ESP RainMaker QR Code & Provisioning Status (swipe right -> Tile 1) */
     s_tileview = lv_tileview_create(scr);
     lv_obj_set_pos(s_tileview, 0, 0);
     lv_obj_set_size(s_tileview, BSP_LCD_H_RES, BSP_LCD_V_RES);
@@ -550,8 +678,13 @@ static void build_dashboard_widgets(void)
     lv_obj_set_style_bg_opa(s_tileview, LV_OPA_COVER, 0);
     lv_obj_set_scrollbar_mode(s_tileview, LV_SCROLLBAR_MODE_OFF);
 
-    s_tile_main = lv_tileview_add_tile(s_tileview, 0, 0, LV_DIR_RIGHT);
-    s_tile_qr   = lv_tileview_add_tile(s_tileview, 1, 0, LV_DIR_LEFT);
+    s_tile_log  = lv_tileview_add_tile(s_tileview, 0, 0, LV_DIR_RIGHT);
+    s_tile_main = lv_tileview_add_tile(s_tileview, 1, 0, LV_DIR_HOR);
+    s_tile_qr   = lv_tileview_add_tile(s_tileview, 2, 0, LV_DIR_LEFT);
+
+    lv_obj_set_style_bg_color(s_tile_log, lv_color_hex(COL_BG_DARK), 0);
+    lv_obj_set_style_bg_opa(s_tile_log, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(s_tile_log, 0, 0);
 
     lv_obj_set_style_bg_color(s_tile_main, lv_color_hex(COL_BG_DARK), 0);
     lv_obj_set_style_bg_opa(s_tile_main, LV_OPA_COVER, 0);
@@ -561,10 +694,15 @@ static void build_dashboard_widgets(void)
     lv_obj_set_style_bg_opa(s_tile_qr, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_tile_qr, 0, 0);
 
+    build_screen3_event_log(s_tile_log);
     build_screen1_main_dashboard(s_tile_main);
     build_screen2_rainmaker_qr(s_tile_qr);
 
-    /* Covers both tiles. Not clickable, so a touch still reaches the
+    /* Boot onto the Main Safety Dashboard in the center tile */
+    lv_obj_update_layout(s_tileview);
+    lv_tileview_set_tile(s_tileview, s_tile_main, LV_ANIM_OFF);
+
+    /* Covers all three tiles. Not clickable, so a touch still reaches the
      * tileview and restarts LVGL's idle timer. Hidden until the idle
      * timeout dims the panel. */
     s_dim_overlay = lv_obj_create(scr);
@@ -653,6 +791,53 @@ static void screen_dim_service(bool alarm)
     ESP_LOGI(TAG, "LCD %s", want_dim ? "dimmed" : "full brightness");
 }
 
+/* CST816S raw Y range on the 1.83" 240x284 P183B001-V4-CTP panel:
+ * Raw Y runs inverted from ~286 at the top edge down to ~40 at the bottom edge.
+ * Without remapping [40..286] before inverting, bsp_touch_new()'s raw (284 - y)
+ * capped bottom-edge touches at 284 - 40 = 244, leaving the y=252..280 button
+ * unreachable. Map [40..286] -> [283..0] directly and keep mirror_y=false so
+ * coordinates stay strictly within [0..BSP_LCD_V_RES - 1]. */
+#define CST816S_RAW_Y_MIN  40
+#define CST816S_RAW_Y_MAX  286
+
+static void touch_process_coordinates(esp_lcd_touch_handle_t tp,
+                                      uint16_t *x,
+                                      uint16_t *y,
+                                      uint16_t *strength,
+                                      uint8_t *point_num,
+                                      uint8_t max_point_num)
+{
+    (void)tp;
+    (void)strength;
+    (void)max_point_num;
+
+    const int32_t out_x_max = (int32_t)BSP_LCD_H_RES - 1;
+    const int32_t out_y_max = (int32_t)BSP_LCD_V_RES - 1;
+
+    for (uint8_t i = 0; i < *point_num; i++) {
+        int32_t rx = (int32_t)x[i];
+        int32_t ry = (int32_t)y[i];
+
+        if (rx < 0) {
+            rx = 0;
+        } else if (rx > out_x_max) {
+            rx = out_x_max;
+        }
+
+        int32_t mapped_y;
+        if (ry <= CST816S_RAW_Y_MIN) {
+            mapped_y = 0;
+        } else if (ry >= CST816S_RAW_Y_MAX) {
+            mapped_y = out_y_max;
+        } else {
+            mapped_y = ((ry - CST816S_RAW_Y_MIN) * out_y_max) / (CST816S_RAW_Y_MAX - CST816S_RAW_Y_MIN);
+        }
+
+        x[i] = (uint16_t)rx;
+        y[i] = (uint16_t)(out_y_max - mapped_y);
+    }
+}
+
 esp_err_t ui_dashboard_init(void)
 {
     if (s_ui_ready) {
@@ -718,12 +903,14 @@ esp_err_t ui_dashboard_init(void)
      *    I2C_NUM_0 master bus handle via i2c_master_get_bus_handle(), so CST816S
      *    (0x15) and BME690 (0x76) share I2C_NUM_0 cleanly. */
     if (bsp_touch_new(NULL, &s_touch_handle) == ESP_OK && s_touch_handle != NULL) {
+        (void)esp_lcd_touch_set_mirror_y(s_touch_handle, false);
+        s_touch_handle->config.process_coordinates = touch_process_coordinates;
         const lvgl_port_touch_cfg_t touch_cfg = {
             .disp = s_disp,
             .handle = s_touch_handle,
         };
         if (lvgl_port_add_touch(&touch_cfg) != NULL) {
-            ESP_LOGI(TAG, "CST816S touch controller registered (swipe left for RainMaker QR screen)");
+            ESP_LOGI(TAG, "CST816S touch controller registered (swipe right for Event Log, left for RainMaker QR)");
         }
     } else {
         ESP_LOGW(TAG, "Touch controller not detected; dashboard running in non-touch mode");
@@ -735,8 +922,21 @@ esp_err_t ui_dashboard_init(void)
     }
 
     s_ui_ready = true;
-    ESP_LOGI(TAG, "1.83\" ST7789P3 LCD 2-screen tileview initialized (%dx%d)", BSP_LCD_H_RES, BSP_LCD_V_RES);
+    ESP_LOGI(TAG, "1.83\" ST7789P3 LCD 3-screen tileview initialized (%dx%d)", BSP_LCD_H_RES, BSP_LCD_V_RES);
     return ESP_OK;
+}
+
+static uint32_t severity_to_color_hex(event_log_severity_t sev)
+{
+    switch (sev) {
+    case EVENT_LOG_SEV_ALARM:
+        return COL_ALARM_RED;
+    case EVENT_LOG_SEV_WARN:
+        return COL_WARN_AMBER;
+    case EVENT_LOG_SEV_MUTED:
+    default:
+        return COL_TEXT_MUTED;
+    }
 }
 
 void ui_dashboard_update(const app_telemetry_t *tel)
@@ -754,9 +954,23 @@ void ui_dashboard_update(const app_telemetry_t *tel)
                          tel->state == APP_STATE_PERIPH_FAULT);
     screen_dim_service(screen_alarm);
 
-    bool state_urgent = (tel->state == APP_STATE_PERIPH_FAULT || tel->sensor.sample_updated);
+    uint32_t cur_log_gen = event_log_get_generation();
+    bool log_dirty = (cur_log_gen != s_last_log_gen);
+    bool state_urgent = (tel->state == APP_STATE_PERIPH_FAULT ||
+                         tel->sensor.sample_updated ||
+                         log_dirty);
     if (!state_urgent && ((now_us - s_last_ui_update_us) < ((int64_t)UI_REFRESH_INTERVAL_MS * 1000LL))) {
         return;
+    }
+
+    static char s_log_lines[EVENT_LOG_CAPACITY][40];
+    static event_log_severity_t s_log_sevs[EVENT_LOG_CAPACITY];
+    size_t log_count = 0U;
+    if (log_dirty) {
+        log_count = event_log_format_newest(s_log_lines,
+                                            sizeof(s_log_lines[0]),
+                                            s_log_sevs,
+                                            EVENT_LOG_CAPACITY);
     }
 
     if (!bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
@@ -765,7 +979,7 @@ void ui_dashboard_update(const app_telemetry_t *tel)
     s_last_ui_update_us = now_us;
 
     /* ======================================================================
-     * SCREEN 1 (Tile 0,0): Main IEC 60730 Safety Dashboard
+     * SCREEN 1 (Tile 1,0): Main IEC 60730 Safety Dashboard
      * ====================================================================== */
     uint32_t banner_col = COL_OK_GREEN;
     const char *banner_txt = "NORMAL - SAFE";
@@ -860,7 +1074,7 @@ void ui_dashboard_update(const app_telemetry_t *tel)
 #endif
 
     /* ======================================================================
-     * SCREEN 2 (Tile 1,0): ESP RainMaker QR Code & Provisioning Status
+     * SCREEN 2 (Tile 2,0): ESP RainMaker QR Code & Provisioning Status
      * ====================================================================== */
     uint32_t qr_col = COL_INIT_BLUE;
     switch (tel->iiot.state) {
@@ -909,6 +1123,44 @@ void ui_dashboard_update(const app_telemetry_t *tel)
     if (tel->iiot.node_id[0] != '\0') {
         snprintf(buf, sizeof(buf), "Node:%s  < Swipe Right", tel->iiot.node_id);
         update_label_if_changed(s_lbl_qr_node, buf);
+    }
+
+    /* ======================================================================
+     * SCREEN 3 (Tile 0,0): System Event Log (Newest First)
+     * ====================================================================== */
+    update_bg_color_if_changed(s_log_banner_panel, &s_log_banner_col_cache, banner_col);
+
+    if (log_dirty) {
+        bool hide_empty = (log_count > 0U);
+        if (s_lbl_log_empty != NULL && s_log_empty_hidden != hide_empty) {
+            lv_obj_set_hidden(s_lbl_log_empty, hide_empty);
+            s_log_empty_hidden = hide_empty;
+        }
+        for (size_t i = 0; i < EVENT_LOG_CAPACITY; i++) {
+            lv_obj_t *lbl = s_log_labels[i];
+            if (lbl == NULL) {
+                continue;
+            }
+            if (i < log_count) {
+                uint32_t col = severity_to_color_hex(s_log_sevs[i]);
+                if (s_log_label_cols[i] != col) {
+                    s_log_label_cols[i] = col;
+                    lv_obj_set_style_text_color(lbl, lv_color_hex(col), 0);
+                }
+                update_label_if_changed(lbl, s_log_lines[i]);
+                if (s_log_label_hidden[i]) {
+                    lv_obj_set_hidden(lbl, false);
+                    s_log_label_hidden[i] = false;
+                }
+            } else {
+                update_label_if_changed(lbl, "");
+                if (!s_log_label_hidden[i]) {
+                    lv_obj_set_hidden(lbl, true);
+                    s_log_label_hidden[i] = true;
+                }
+            }
+        }
+        s_last_log_gen = cur_log_gen;
     }
 
     bsp_display_unlock();

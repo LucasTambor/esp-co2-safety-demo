@@ -31,6 +31,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app_controller.h"
+#include "event_log.h"
 #include "iiot_rainmaker.h"
 #include "ui_dashboard.h"
 
@@ -102,15 +103,18 @@ void app_main(void)
     /* Phase 1: Initialize NVS Flash, 1.83" LCD, and WS2812 RGB LED before
      * starting LP Companion supervision so SPI LCD reset (~150 ms) and NVS
      * initialization do not consume the post-boot checkpoint window ([ISS-009]). */
-    if (iiot_nvs_init() != ESP_OK) {
+    bool nvs_ok = (iiot_nvs_init() == ESP_OK);
+    if (!nvs_ok) {
         ESP_LOGW(TAG, "IIoT NVS init warning (continuing in local safety mode)");
     }
+    (void)event_log_init(nvs_ok);
 
     if (ui_dashboard_init() != ESP_OK) {
         ESP_LOGW(TAG, "HMI dashboard init warning (continuing in headless safety mode)");
     }
 
     if (app_controller_init(&tel) != ESP_OK) {
+        event_log_observe(&tel);
         iiot_rainmaker_service(&tel);
         ui_dashboard_update(&tel);
         ESP_LOGE(TAG, "Application Controller init failed (app_fault_mask=0x%04" PRIx32 ", state=%s). Awaiting LP Companion WDT reset...",
@@ -122,6 +126,7 @@ void app_main(void)
      * provisioning ONLY AFTER app_controller_init() has completed the LP
      * Post-Boot BIST handshake, peripheral self-tests, and initial warmup loops. */
     (void)iiot_rainmaker_start_after_app_init();
+    event_log_observe(&tel);
     iiot_rainmaker_service(&tel);
     ui_dashboard_update(&tel);
     log_telemetry_summary(&tel);
@@ -130,6 +135,7 @@ void app_main(void)
 
     while (1) {
         esp_err_t step_err = app_controller_step(&tel);
+        event_log_observe(&tel);
         iiot_rainmaker_service(&tel);
         ui_dashboard_update(&tel);
 

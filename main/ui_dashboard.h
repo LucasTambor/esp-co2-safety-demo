@@ -8,17 +8,21 @@
  * ESP-SensairShuttle Industrial HMI Dashboard (1.83" 240x284 ST7789P3 LCD
  * + WS2812 Addressable RGB Status Indicator on GPIO27).
  *
- * Displays:
- *  1. Top Status Banner: Application state (NORMAL, WARNING, CO2 ALARM, PERIPH FAULT)
- *     and live LP<->HP Mailbox link heartbeat.
- *  2. Process & Actuator Panel: Live eCO2 (ppm), Warning/Alarm/Recovery setpoints,
- *     Temperature (C), Humidity (%RH), Gas Resistance (kOhm), Relay coil state
- *     (CLOSED [GPIO4=1] vs OPEN [GPIO4=0]), and GPIO4 physical pad readback status.
- *  3. LP<->HP Mailbox Communication Bar: Raw LP_STATUS hex bitmask (e.g. 40000067h),
- *     LP RX frame counter, CKPT TX counter, and Q&A / IRQ link state.
- *  4. Granular IEC 60730 BIST & Host Audit Matrix:
- *     - LP-Core BIST badges: REG, CSR, MARCH, ABRHM, STACK, FLASH
- *     - HP-Core Host Audit badges (with execution time in ms): CPU, CSR, RAM
+ * Horizontal 3-screen LVGL tileview (boots on center Safety Dashboard):
+ *  - Screen 1 (Center Tile): Main IEC 60730 Safety Dashboard:
+ *     1. Top Status Banner: Application state (NORMAL, WARNING, CO2 ALARM, PERIPH FAULT)
+ *        and live LP<->HP Mailbox link heartbeat.
+ *     2. Process & Actuator Panel: Live eCO2 (ppm), Warning/Alarm/Recovery setpoints,
+ *        Temperature (C), Humidity (%RH), Gas Resistance (kOhm), Relay coil state
+ *        (CLOSED [GPIO4=1] vs OPEN [GPIO4=0]), and GPIO4 physical pad readback status.
+ *     3. LP<->HP Mailbox Communication Bar: Raw LP_STATUS hex bitmask (e.g. 40000067h),
+ *        LP RX frame counter, CKPT TX counter, and Q&A / IRQ link state.
+ *     4. Granular IEC 60730 BIST & Host Audit Matrix:
+ *        - LP-Core BIST badges: REG, CSR, MARCH, ABRHM, STACK, FLASH
+ *        - HP-Core Host Audit badges (with execution time in ms): CPU, CSR, RAM
+ *  - Screen 2 (Right Tile, swipe left): ESP RainMaker BLE QR & Cloud Status.
+ *  - Screen 3 (Left Tile, swipe right): Timestamped System Event Log (boots,
+ *     reboots, alarms, threshold changes, peripheral faults, and failed tests).
  */
 
 #pragma once
