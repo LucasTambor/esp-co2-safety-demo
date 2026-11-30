@@ -20,7 +20,7 @@ The system strictly enforces the **ESP-BIST Host Diagnostics Asymmetric Trust Mo
    - Evaluates application-level peripheral plausibility (`co2_sensor_service()` and `relay_actuator_verify_readback()`) and calls `bist_hd_checkpoint_reached()` **only** when all peripheral and data integrity checks pass.
    - Reads `LP_STATUS` and HP audit slots purely as **read-only telemetry** for serial logging and HMI display (it never duplicates or overrides the LP companion's BIST judgment).
 4. **HP-Core Industrial HMI (`ui_dashboard` in `main/ui_dashboard.c`) & IIoT Agent (`iiot_rainmaker` in `main/iiot_rainmaker.c`) — Non-Interfering QM Observers**:
-   - Renders `app_telemetry_t` on the 1.83" ST7789P3 SPI LCD (`240x284`), WS2812 RGB LED (`GPIO27`), and I2S PDM Speaker (`GPIO1`/`GPIO7`/`GPIO8`), and publishes telemetry to ESP RainMaker Cloud over Wi-Fi 6 without interfering with `BIST_HD_AUDIT_RAM` or delaying `bist_hd_checkpoint_reached()`.
+   - Renders `app_telemetry_t` on the 1.83" ST7789P3 SPI LCD (`240x284`) and drives the on-demand I2S0 PDM Speaker (`GPIO1`/`GPIO7`/`GPIO8`, kept closed when silent so `ESP_PM_APB_FREQ_MAX` is released), and publishes telemetry to ESP RainMaker Cloud over Wi-Fi 6 without interfering with `BIST_HD_AUDIT_RAM` or delaying `bist_hd_checkpoint_reached()`.
 
 ---
 
@@ -64,13 +64,13 @@ stateDiagram-v2
     APP_STATE_PERIPH_FAULT --> [*] : LP Companion Detects Missed Checkpoint Deadline -> LP WDT Hardware Reset (~1.05 s max)
 ```
 
-| State | Relay Coil (`GPIO4`) | Audible Buzzer (`GPIO1`/`7`/`8`) | RGB LED (`GPIO27`) | LCD Top Banner | Alive Checkpoints (`bist_hd_checkpoint_reached`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`APP_STATE_INIT`** | `LOW (0)` (OPEN / Safe) | `OFF` | Solid Blue | `BOOT BIST INIT` (Blue) | Sent during 10-loop startup warmup |
-| **`APP_STATE_NORMAL`** | `HIGH (1)` (CLOSED / Normal) | `OFF` | Slow Breathe Green | `NORMAL - SAFE` (Green) | Active every loop |
-| **`APP_STATE_WARNING`** | `HIGH (1)` (CLOSED / Normal) | `OFF` | Slow Blink Amber | `CO2 WARNING` (Amber) | Active every loop |
-| **`APP_STATE_CO2_ALARM`** | `LOW (0)` (OPEN / Safe) | `ON` (`185 ms` pulse) | Fast Blink Red | `CO2 ALARM - TRIP` (Red) | Active every loop (MCU & peripherals healthy; process tripped) |
-| **`APP_STATE_PERIPH_FAULT`** | `LOW (0)` (OPEN / Safe) | `ON` (`93 ms` rapid siren) | Fast Blink Red | `PERIPHERAL FAULT` / `FAULT: HANG INJ` (Red) | **Withheld (`LP_LINK_CKPT_WITHHELD`)** -> LP WDT resets SoC |
+| State | Relay Coil (`GPIO4`) | Audible Buzzer (`GPIO1`/`7`/`8`) | LCD Top Banner | Alive Checkpoints (`bist_hd_checkpoint_reached`) |
+| :--- | :---: | :---: | :---: | :--- |
+| **`APP_STATE_INIT`** | `LOW (0)` (OPEN / Safe) | `OFF` (`I2S0` closed) | `BOOT BIST INIT` (Blue) | Sent during 10-loop startup warmup |
+| **`APP_STATE_NORMAL`** | `HIGH (1)` (CLOSED / Normal) | `OFF` (`I2S0` closed) | `NORMAL - SAFE` (Green) | Active every loop |
+| **`APP_STATE_WARNING`** | `HIGH (1)` (CLOSED / Normal) | `OFF` (`I2S0` closed) | `CO2 WARNING` (Amber) | Active every loop |
+| **`APP_STATE_CO2_ALARM`** | `LOW (0)` (OPEN / Safe) | `ON` (`185 ms` pulse) | `CO2 ALARM - TRIP` (Red) | Active every loop (MCU & peripherals healthy; process tripped) |
+| **`APP_STATE_PERIPH_FAULT`** | `LOW (0)` (OPEN / Safe) | `ON` (`93 ms` rapid siren) | `PERIPHERAL FAULT` / `FAULT: HANG INJ` (Red) | **Withheld (`LP_LINK_CKPT_WITHHELD`)** -> LP WDT resets SoC |
 
 ---
 
@@ -128,7 +128,7 @@ stateDiagram-v2
 
 ### SR-9: Freedom From Interference (FFI) Between QM HMI Display and Safety Loop
 - **IEC 60730-1 Ed 5.1 Reference**: **Clause `H.11.12.7` (Freedom From Interference) & Table H.1 Component `6.3` (Timing)** | **Controlled Fault**: *QM UI task blocking safety loop or corrupting DMA buffers* | **Measure**: *Priority separation & bounded time-slot lock (`H.2.18.10.4`)*
-- **Requirement Definition**: The local HMI (`main/ui_dashboard.c`) shall run at lower priority (`LVGL` priority `4`, `buzzer_task` priority `4`) than the supervised safety control loop (`main_task` priority `10`), use a bounded `5 ms` mutex lock timeout (`bsp_display_lock(5)`), and allocate LVGL widget memory from PSRAM (`CONFIG_LV_USE_CLIB_MALLOC=y`). The HMI renders a 3-screen horizontal tileview (System Event Log, Safety Dashboard, and RainMaker QR), where the event log (`main/event_log.c`) operates as a non-interfering QM observer in static RAM and persists snapshots asynchronously at priority `2` without writing NVS from the control loop or during fault states.
+- **Requirement Definition**: The local HMI (`main/ui_dashboard.c`) shall run at lower priority (`LVGL` priority `4`, `buzzer_task` priority `4`) than the supervised safety control loop (`main_task` priority `10`), use a bounded `5 ms` mutex lock timeout (`bsp_display_lock(5)`), allocate LVGL widget memory from PSRAM (`CONFIG_LV_USE_CLIB_MALLOC=y`), and keep the `I2S0` PDM TX codec closed (`esp_codec_dev_close`) whenever no alarm is active so circular audio GDMA is quiesced and `ESP_PM_APB_FREQ_MAX` is released. The HMI renders a 3-screen horizontal tileview (System Event Log, Safety Dashboard, and RainMaker QR), where the event log (`main/event_log.c`) operates as a non-interfering QM observer in static RAM and persists snapshots asynchronously at priority `2` without writing NVS from the control loop or during fault states.
 
 ### SR-10: Freedom From Interference (FFI) & Input Clamping for QM IIoT Cloud (`ESP RainMaker`)
 - **IEC 60730-1 Ed 5.1 Reference**: **Clause `H.11.12.7` (FFI), Table H.1 Component `6.1` (External communication — data) & Component `6.3` (Timing)** | **Controlled Fault**: *Unauthorized remote relay actuation, unsafe threshold write, or network blocking* | **Measure**: *Plausibility check (`H.2.18.13`) & Time-slot isolation (`H.2.18.10.4`)*
@@ -166,7 +166,7 @@ stateDiagram-v2
 | **SR-6** | **7.1** Digital I/O | Output verification (**H.2.18.12**) & Plausibility (**H.2.18.13**) | `CONFIG_CO2_RELAY_GPIO=4` | `main/relay_actuator.c`, `main/app_controller.c`, `main/ui_dashboard.c` | Verify `RELAY: CLOSED (1)` and `IO4:OK` on LCD in normal state, and Exercise 3 fault lockout when `GPIO4` is shorted to `GND`. |
 | **SR-7** | **7.2.1** A/D & **7.2.2** Sensor I/O | Plausibility check (**H.2.18.13**) | `CONFIG_CO2_I2C_SDA_GPIO=2`, `CONFIG_CO2_I2C_SCL_GPIO=3`, `CONFIG_CO2_STUCK_SAMPLE_LIMIT=15` | `main/co2_sensor.c` (`co2_sensor_init`, `co2_sensor_service`, `validate_sample_plausibility`) | Verify live `ppm`, `T`, `RH`, `G`, `IAQ`, and `SENS:OK` on LCD. |
 | **SR-8** | **6.3** Timing & **7.1/7.2** I/O | Hysteresis plausibility (**H.2.18.13**) & Logical monitoring (**H.2.18.10.2**) | `CONFIG_CO2_WARNING_THRESHOLD_PPM=800`, `CONFIG_CO2_ALARM_THRESHOLD_PPM=1000`, `CONFIG_CO2_HYSTERESIS_PPM=150` | `main/app_controller.c` (`evaluate_co2_control_logic`, `poll_user_button`) | Breathe on sensor -> `CO2 ALARM - TRIP` at `>= 1000 ppm`, relay opens, recovers `<= 850 ppm`. |
-| **SR-9** | **H.11.12.7** FFI & **6.3** Timing | Priority separation & bounded lock (**H.2.18.10.4**) | `CONFIG_SPIRAM=y`, `CONFIG_LV_USE_CLIB_MALLOC=y`, `CONFIG_LV_USE_TILEVIEW=y`, `CONFIG_LV_USE_QRCODE=y` | `main/ui_dashboard.c` (`ui_dashboard_init`, `ui_dashboard_update`), `main/event_log.c` | Verify 240x284 LCD 3-screen tileview and WS2812 RGB LED update smoothly while `HP:RAM` and `QA/IRQ` remain green. |
+| **SR-9** | **H.11.12.7** FFI & **6.3** Timing | Priority separation & bounded lock (**H.2.18.10.4**) | `CONFIG_SPIRAM=y`, `CONFIG_LV_USE_CLIB_MALLOC=y`, `CONFIG_LV_USE_TILEVIEW=y`, `CONFIG_LV_USE_QRCODE=y` | `main/ui_dashboard.c` (`ui_dashboard_init`, `ui_dashboard_update`), `main/event_log.c` | Verify 240x284 LCD 3-screen tileview updates smoothly and `I2S0` stays closed in `NORMAL` while `HP:RAM` and `QA/IRQ` remain green. |
 | **SR-10** | **H.11.12.7** FFI & **6.1/6.3** Comm | Input clamping (**H.2.18.13**) & Async work queue (**H.2.18.10.4**) | `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`, `CONFIG_ESP_RMAKER_ASSISTED_CLAIM=y`, `CONFIG_CO2_IIOT_REPORT_PERIOD_SEC=30` | `main/iiot_rainmaker.c`, `main/app_controller.c` (`app_controller_set_thresholds`) | Swipe left on LCD to scan QR code in ESP RainMaker app; verify cloud telemetry, push alerts, and threshold clamping. |
 | **SR-11** | **4.2** Variable memory & **5.1** Data path | One-bit redundancy / complementary shadow storage (**H.2.19.4.2**, **H.2.18.15**) | — | `main/app_controller.c` (`app_safety_shadow_t`, `verify_safety_shadow_integrity`), `main/relay_actuator.c` | Verify bitwise-inverted shadow check runs every cycle and trips `APP_FAULT_DATA_CORRUPTION` on mismatch. |
 | **SR-12** | **5.1/5.2** Data path & **6.3** Timing | Bounded timeout (**H.2.18.10.4**) & Transfer retry (**H.2.18.2.2**) | — | `main/co2_sensor.c` (`bme690_i2c_read_bounded`, `bme690_i2c_write_bounded`) | Verify BME690 I2C transactions enforce a `60 ms` timeout and automatically retry on transient bus contention. |

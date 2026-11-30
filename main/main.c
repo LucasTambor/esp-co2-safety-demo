@@ -5,7 +5,7 @@
  */
 
 /*
- * Iteration 5: ESP-SensairShuttle LCD Dashboard, RGB LED Indicator & Complete
+ * ESP-SensairShuttle LCD Dashboard & Complete
  * IEC 60730 Class B CO2 Sensor & Fail-Safe Relay Demo
  *
  * Target: ESP-SensairShuttle (ESP32-C5)
@@ -20,7 +20,7 @@
  *    read-only telemetry collection.
  *  - Industrial HMI Dashboard (ui_dashboard): Renders live eCO2 telemetry, relay
  *    status, LP<->HP mailbox communication counters, and granular per-test
- *    LP/HP BIST status on the 1.83" 240x284 ST7789P3 LCD and WS2812 RGB LED.
+ *    LP/HP BIST status on the 1.83" 240x284 ST7789P3 LCD with on-demand alarm audio.
  */
 
 #include <stdio.h>
@@ -100,9 +100,9 @@ void app_main(void)
     ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Iteration 5");
     ESP_LOGI(TAG, "==========================================================");
 
-    /* Phase 1: Initialize NVS Flash, 1.83" LCD, and WS2812 RGB LED before
-     * starting LP Companion supervision so SPI LCD reset (~150 ms) and NVS
-     * initialization do not consume the post-boot checkpoint window ([ISS-009]). */
+    /* Phase 1: Initialize NVS Flash and 1.83" LCD HMI before starting LP
+     * Companion supervision so SPI LCD reset (~150 ms) and NVS initialization
+     * do not consume the post-boot checkpoint window ([ISS-009]). */
     bool nvs_ok = (iiot_nvs_init() == ESP_OK);
     if (!nvs_ok) {
         ESP_LOGW(TAG, "IIoT NVS init warning (continuing in local safety mode)");

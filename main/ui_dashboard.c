@@ -21,7 +21,6 @@
 #include "bsp/display.h"
 #include "bsp/touch.h"
 #include "esp_codec_dev.h"
-#include "led_indicator.h"
 #include "lvgl.h"
 #include "esp_lvgl_port.h"
 #include "esp_lvgl_port_touch.h"
@@ -62,14 +61,12 @@ static const char *TAG = "ui_dash";
 
 static bool s_ui_ready = false;
 static int64_t s_last_ui_update_us = 0;
-static app_state_t s_last_led_state = (app_state_t)(-1);
 static volatile app_state_t s_buzzer_target_state = APP_STATE_INIT;
 static TaskHandle_t s_buzzer_task_handle = NULL;
 
-static led_indicator_handle_t s_leds[BSP_LED_NUM] = {NULL};
 static esp_codec_dev_handle_t s_spk_codec = NULL;
 static int16_t s_buzzer_tone_pcm[BUZZER_CHUNK_SAMPLES];
-static int16_t s_buzzer_silence_pcm[BUZZER_CHUNK_SAMPLES];
+static int16_t s_buzzer_tx_pcm[BUZZER_CHUNK_SAMPLES];
 static lv_display_t *s_disp = NULL;
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
 static lv_obj_t *s_dim_overlay = NULL;
@@ -135,19 +132,34 @@ static bool s_log_empty_hidden = false;
 static uint32_t s_log_banner_col_cache = 0;
 static uint32_t s_last_log_gen = 0;
 
+static void buzzer_write_silence_chunk(void)
+{
+    memset(s_buzzer_tx_pcm, 0, sizeof(s_buzzer_tx_pcm));
+    (void)esp_codec_dev_write(s_spk_codec, s_buzzer_tx_pcm, sizeof(s_buzzer_tx_pcm));
+}
+
+static void buzzer_write_tone_chunk(void)
+{
+    /* Copy immutable tone template into scratch TX buffer because esp_codec_dev
+     * software volume processing scales the passed buffer in-place during fade-in. */
+    memcpy(s_buzzer_tx_pcm, s_buzzer_tone_pcm, sizeof(s_buzzer_tx_pcm));
+    (void)esp_codec_dev_write(s_spk_codec, s_buzzer_tx_pcm, sizeof(s_buzzer_tx_pcm));
+}
+
 static void buzzer_audio_task(void *arg)
 {
     (void)arg;
+    bool codec_opened = false;
     bool pa_enabled = false;
 
     while (1) {
         app_state_t st = s_buzzer_target_state;
 
         if (st != APP_STATE_CO2_ALARM && st != APP_STATE_PERIPH_FAULT) {
+            if (codec_opened) {
+                buzzer_write_silence_chunk();
+            }
             if (pa_enabled) {
-                (void)esp_codec_dev_write(s_spk_codec,
-                                          s_buzzer_silence_pcm,
-                                          sizeof(s_buzzer_silence_pcm));
                 (void)gpio_set_level(BSP_SPEAKER_EN, 0);
                 pa_enabled = false;
                 if (gpio_get_level(BSP_SPEAKER_EN) != 0) {
@@ -155,10 +167,32 @@ static void buzzer_audio_task(void *arg)
                              (int)BSP_SPEAKER_EN);
                 }
             }
+            if (codec_opened) {
+                /* Close I2S0 PDM TX channel when silent to stop continuous 2.82 MHz
+                 * circular GDMA streaming and release ESP_PM_APB_FREQ_MAX lock. */
+                (void)esp_codec_dev_close(s_spk_codec);
+                codec_opened = false;
+            }
             /* Park task indefinitely (0% CPU usage, zero wakeups) until
              * ui_dashboard_update() triggers xTaskNotifyGive() on alarm/fault entry. */
             (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
+        }
+
+        if (!codec_opened) {
+            esp_codec_dev_sample_info_t fs = {
+                .sample_rate = BUZZER_SAMPLE_RATE_HZ,
+                .channel = 1,
+                .bits_per_sample = 16,
+            };
+            int open_ret = esp_codec_dev_open(s_spk_codec, &fs);
+            if (open_ret != ESP_CODEC_DEV_OK) {
+                ESP_LOGE(TAG, "esp_codec_dev_open failed on alarm wake: %d", open_ret);
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+            (void)esp_codec_dev_set_out_vol(s_spk_codec, 100);
+            codec_opened = true;
         }
 
         if (!pa_enabled) {
@@ -183,19 +217,13 @@ static void buzzer_audio_task(void *arg)
                 s_buzzer_target_state != APP_STATE_PERIPH_FAULT) {
                 break;
             }
-            (void)esp_codec_dev_write(s_spk_codec,
-                                      s_buzzer_tone_pcm,
-                                      sizeof(s_buzzer_tone_pcm));
+            buzzer_write_tone_chunk();
         }
 
         /* Flush two silent chunks into the I2S PDM TX DMA ring buffer so it
          * zeroes out cleanly between beeps instead of repeating the last DMA descriptor */
-        (void)esp_codec_dev_write(s_spk_codec,
-                                  s_buzzer_silence_pcm,
-                                  sizeof(s_buzzer_silence_pcm));
-        (void)esp_codec_dev_write(s_spk_codec,
-                                  s_buzzer_silence_pcm,
-                                  sizeof(s_buzzer_silence_pcm));
+        buzzer_write_silence_chunk();
+        buzzer_write_silence_chunk();
 
         vTaskDelay(off_delay);
     }
@@ -208,7 +236,7 @@ static void buzzer_audio_init(void)
                                ? (int16_t)BUZZER_AMPLITUDE
                                : (int16_t)(-BUZZER_AMPLITUDE);
     }
-    memset(s_buzzer_silence_pcm, 0, sizeof(s_buzzer_silence_pcm));
+    memset(s_buzzer_tx_pcm, 0, sizeof(s_buzzer_tx_pcm));
 
     s_spk_codec = bsp_audio_codec_speaker_init();
     if (s_spk_codec == NULL) {
@@ -216,6 +244,16 @@ static void buzzer_audio_init(void)
         return;
     }
 
+    /* Enable input + output buffer on BSP_SPEAKER_EN (PA_CTL = GPIO1) and force
+     * LOW immediately (bsp_audio_codec_speaker_init drives it HIGH) so gpio_get_level()
+     * verifies physical pad state (IEC 60730 H.2.18.12 / [PROD-GAP-6] / SR-13)
+     * with zero startup pop and zero GPIO conflict logs. */
+    (void)gpio_set_direction(BSP_SPEAKER_EN, GPIO_MODE_INPUT_OUTPUT);
+    (void)gpio_set_level(BSP_SPEAKER_EN, 0);
+
+    /* Prime software volume block once at startup (avoiding runtime heap allocs
+     * per MISRA-C Dir 4.12), then immediately close the codec so i2s_channel_disable()
+     * stops continuous 2.82 MHz PDM GDMA and releases ESP_PM_APB_FREQ_MAX while idle. */
     esp_codec_dev_sample_info_t fs = {
         .sample_rate = BUZZER_SAMPLE_RATE_HZ,
         .channel = 1,
@@ -226,16 +264,8 @@ static void buzzer_audio_init(void)
         ESP_LOGE(TAG, "esp_codec_dev_open failed: %d", open_ret);
         return;
     }
-
-    /* Call esp_codec_dev_set_out_vol(100) AFTER esp_codec_dev_open() so dev->output_opened
-     * is true and software volume is set to 0 dB (unity gain). */
     (void)esp_codec_dev_set_out_vol(s_spk_codec, 100);
-
-    /* Enable input + output buffer on BSP_SPEAKER_EN (PA_CTL = GPIO1) without
-     * re-running gpio_config() so gpio_get_level() verifies physical pad state
-     * (IEC 60730 H.2.18.12 / [PROD-GAP-6] / SR-13) with zero GPIO conflict logs. */
-    (void)gpio_set_direction(BSP_SPEAKER_EN, GPIO_MODE_INPUT_OUTPUT);
-    (void)gpio_set_level(BSP_SPEAKER_EN, 0);
+    (void)esp_codec_dev_close(s_spk_codec);
 
     BaseType_t task_ok = xTaskCreate(buzzer_audio_task,
                                      "buzzer_task",
@@ -248,7 +278,7 @@ static void buzzer_audio_init(void)
         return;
     }
 
-    ESP_LOGI(TAG, "Dedicated BSP Speaker buzzer task started (parked via ulTaskNotifyTake)");
+    ESP_LOGI(TAG, "On-demand BSP Speaker buzzer task ready (I2S0 closed while idle)");
 }
 
 static void update_buzzer_state(app_state_t state)
@@ -719,45 +749,6 @@ static void build_dashboard_widgets(void)
     lv_obj_move_foreground(s_dim_overlay);
 }
 
-static void update_rgb_led(app_state_t state)
-{
-    if (s_leds[0] == NULL || state == s_last_led_state) {
-        return;
-    }
-
-    /* Stop previous effects before starting the new state pattern */
-    for (int eff = 0; eff < BSP_LED_MAX; eff++) {
-        (void)led_indicator_stop(s_leds[0], eff);
-    }
-
-    switch (state) {
-    case APP_STATE_NORMAL:
-        /* Green slow breathe */
-        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x00, 0x40, 0x00));
-        (void)led_indicator_start(s_leds[0], BSP_LED_BREATHE_SLOW);
-        break;
-    case APP_STATE_WARNING:
-        /* Amber slow blink */
-        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x60, 0x30, 0x00));
-        (void)led_indicator_start(s_leds[0], BSP_LED_BLINK_SLOW);
-        break;
-    case APP_STATE_CO2_ALARM:
-    case APP_STATE_PERIPH_FAULT:
-        /* Red fast blink */
-        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x80, 0x00, 0x00));
-        (void)led_indicator_start(s_leds[0], BSP_LED_BLINK_FAST);
-        break;
-    case APP_STATE_INIT:
-    default:
-        /* Blue solid during startup self-test */
-        (void)led_indicator_set_rgb(s_leds[0], SET_IRGB(0, 0x00, 0x20, 0x60));
-        (void)led_indicator_start(s_leds[0], BSP_LED_ON);
-        break;
-    }
-
-    s_last_led_state = state;
-}
-
 static void screen_dim_service(bool alarm)
 {
     if (s_dim_overlay == NULL || s_disp == NULL) {
@@ -844,15 +835,7 @@ esp_err_t ui_dashboard_init(void)
         return ESP_OK;
     }
 
-    /* 1. Initialize Addressable WS2812 RGB LED on GPIO27 & BSP Audio Speaker Buzzer Task */
-    int led_cnt = 0;
-    if (bsp_led_indicator_create(s_leds, &led_cnt, BSP_LED_NUM) == ESP_OK && led_cnt > 0) {
-        update_rgb_led(APP_STATE_INIT);
-        ESP_LOGI(TAG, "WS2812 RGB status indicator initialized on GPIO%d", (int)BSP_LED_RGB_IO);
-    } else {
-        ESP_LOGW(TAG, "Failed to initialize WS2812 RGB LED indicator");
-    }
-
+    /* 1. Initialize on-demand BSP Audio Speaker Buzzer Task (I2S0 closed while idle) */
     buzzer_audio_init();
 
     /* 2. Initialize 1.83" 240x284 ST7789P3 SPI LCD via BSP.
@@ -947,7 +930,6 @@ void ui_dashboard_update(const app_telemetry_t *tel)
 
     int64_t now_us = esp_timer_get_time();
 
-    update_rgb_led(tel->state);
     update_buzzer_state(tel->state);
 
     bool screen_alarm = (tel->state == APP_STATE_CO2_ALARM ||

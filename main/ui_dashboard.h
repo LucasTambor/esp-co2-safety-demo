@@ -6,7 +6,7 @@
 
 /*
  * ESP-SensairShuttle Industrial HMI Dashboard (1.83" 240x284 ST7789P3 LCD
- * + WS2812 Addressable RGB Status Indicator on GPIO27).
+ * + On-Demand I2S0 PDM Audible Alarm Speaker).
  *
  * Horizontal 3-screen LVGL tileview (boots on center Safety Dashboard):
  *  - Screen 1 (Center Tile): Main IEC 60730 Safety Dashboard:
@@ -36,7 +36,7 @@ extern "C" {
 
 /**
  * @brief Initialize the ESP-SensairShuttle 1.83" ST7789P3 LCD (LVGL) and
- *        WS2812 RGB LED indicator.
+ *        on-demand I2S0 PDM audible alarm speaker task.
  *
  * Safe to call before LP Safety Companion startup so that the ~150 ms SPI LCD
  * reset/init sequence does not consume runtime checkpoint loops.
@@ -46,7 +46,7 @@ extern "C" {
 esp_err_t ui_dashboard_init(void);
 
 /**
- * @brief Refresh the LCD dashboard widgets and WS2812 RGB LED effect from the
+ * @brief Refresh the LCD dashboard widgets and audible alarm state from the
  *        latest supervised application telemetry snapshot.
  *
  * Non-blocking: uses a short mutex lock timeout so it never delays the

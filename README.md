@@ -25,7 +25,7 @@ The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC
    - Evaluates application-level peripheral plausibility (`co2_sensor_service()` and `relay_actuator_verify_readback()`) and calls `bist_hd_checkpoint_reached()` **only** when peripheral checks pass.
    - Reads `LP_STATUS` and HDA audit records purely as **read-only telemetry** (`app_telemetry_t`) for serial logging and HMI display.
 4. **HP-Core Industrial HMI Dashboard (`ui_dashboard` in `main/ui_dashboard.c`) — Non-Interfering Observer**:
-   - Renders a **2-screen horizontal `lv_tileview`** on the **1.83" 240x284 ST7789P3 LCD** (with CST816S capacitive touch swiping), **WS2812 RGB LED (`GPIO27`)**, and **I2S PDM Speaker Buzzer**:
+   - Renders a **3-screen horizontal `lv_tileview`** on the **1.83" 240x284 ST7789P3 LCD** (with CST816S capacitive touch swiping) and **On-Demand I2S0 PDM Speaker Buzzer**:
      - **Screen 1 (Main Tile)**: Live eCO2 process data, relay contact & readback status, LP<->HP mailbox communication counters, and individual per-test LP/HP BIST status badges.
      - **Screen 2 (Slide Left)**: Scannable **ESP RainMaker BLE Provisioning QR Code (`lv_qrcode`)** and live Wi-Fi 6 / Cloud MQTT connection status.
    - Allocates LVGL draw buffers in external **8 MB PSRAM** (`buff_spiram = true`) so SPI DMA never collides with live HP internal SRAM March-A (`BIST_HD_AUDIT_RAM`).
@@ -50,7 +50,7 @@ flowchart TB
             RELAY["Fail-Safe Relay Driver (GPIO4)<br/>GPIO_MODE_INPUT_OUTPUT + Pad Readback"]
             BME["ShuttleBoard-BME690 Driver (I2C 0x76)<br/>Non-Blocking 320C Heater + Plausibility"]
             BTN["User / Fault-Injection Button (GPIO28)<br/>Short=Ack Alarm | Hold 2.5s=Inject Hang"]
-            HMI["Industrial HMI (ui_dashboard)<br/>240x284 ST7789 LCD (PSRAM) + WS2812 RGB LED"]
+            HMI["Industrial HMI (ui_dashboard)<br/>240x284 ST7789 LCD + On-Demand I2S0 Buzzer"]
             CTRL -->|"bist_hd_checkpoint_reached()"| HDA
             HDA -->|"Read-Only Telemetry (LP_STATUS & Audits)"| CTRL
             CTRL -->|"Energize / Verify Pad Level"| RELAY
@@ -98,7 +98,7 @@ flowchart TB
 | **External Relay Output** | **`GPIO4`** | **Fail-Safe Relay Coil Control (`CONFIG_CO2_RELAY_GPIO=4`, `GPIO_MODE_INPUT_OUTPUT`)** |
 | **LCD Power Enable** | `GPIO5` | `BSP_LCD_EN` (`PWR_CTRL`) — reserved for 1.83" LCD |
 | **LCD 4-Line SPI** | `GPIO23`–`26` | ST7789P3 Display (`MOSI=23`, `SCLK=24`, `CS=25`, `DC=26`) |
-| **Addressable RGB LED** | `GPIO27` | On-board WS2812 status indicator (`BSP_LED_RGB_IO`) |
+| **Speaker PA Enable** | `GPIO1` | `NS4150B` Class-D Amplifier Enable (`BSP_SPEAKER_EN`, `GPIO_MODE_INPUT_OUTPUT`) |
 | **Boot / User Button** | `GPIO28` | Active-LOW button (`Short press = Ack Alarm`, `Hold 2.5s = Fault Injection`) |
 
 ### 2.2 External Pin Interface on ESP-SensairShuttle
@@ -317,9 +317,9 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 
 ---
 
-### Step 4.5: Industrial HMI Dashboard on 1.83" LCD, WS2812 RGB LED & Audible Speaker Buzzer (`main/ui_dashboard.c`)
+### Step 4.5: Industrial HMI Dashboard on 1.83" LCD & On-Demand Audible Speaker Buzzer (`main/ui_dashboard.c`)
 
-`main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD, WS2812 RGB LED (`GPIO27`), and I2S PDM Speaker Amplifier (`PA_CTL=GPIO1`, `PDM_P=GPIO7`, `PDM_N=GPIO8`):
+`main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD and on-demand I2S0 PDM Speaker Amplifier (`PA_CTL=GPIO1`, `PDM_P=GPIO7`, `PDM_N=GPIO8`):
 
 - **Freedom From Interference (`[ISS-004]`)**: LVGL draw buffers are allocated in **PSRAM (`buff_spiram = true`)** so SPI LCD DMA transfers never touch the internal SRAM span (`_bist_hp_ram_start`..`_bist_hp_ram_end`) marched by `BIST_HD_AUDIT_RAM`.
 - **2-Screen Swipeable LVGL `lv_tileview` Layout (`240x284`)**:
@@ -348,16 +348,11 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
    - `Relay Closed (Normal)` is strictly `PROP_FLAG_READ` (cannot be overridden remotely).
    - `Acknowledge Alarm` triggers `app_controller_acknowledge_alarm()`, which only unlatches the relay if `eCO2 <= recovery_threshold_ppm`.
    - `Warning Threshold (ppm)` and `Alarm Threshold (ppm)` sliders are validated by `app_controller_set_thresholds()` to enforce `warning_ppm + 150 <= alarm_ppm`.
-- **WS2812 RGB LED (`GPIO27`)**:
-  - `APP_STATE_INIT`: Solid Blue
-  - `APP_STATE_NORMAL`: Slow Breathing Green
-  - `APP_STATE_WARNING`: Slow Blinking Amber
-  - `APP_STATE_CO2_ALARM` / `APP_STATE_PERIPH_FAULT`: Fast Blinking Red
-- **Event-Driven Audible Alarm Buzzer Task (`buzzer_audio_task`)**:
-  - Initializes the BSP speaker codec via `bsp_audio_codec_speaker_init()` (`44.1 kHz` 16-bit mono I2S PDM TX).
-  - Instead of dynamically creating/deleting tasks at runtime (`xTaskCreate` / `vTaskDelete`, which violates MISRA-C Dir 4.12 and risks leaking the `i2s_data` mutex if deleted mid-write), `buzzer_audio_task` is created once at startup and **parks indefinitely (`ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` — 0% CPU usage, zero wakeups)** while the system is in `INIT`, `NORMAL`, or `WARNING`.
+- **On-Demand Event-Driven Audible Alarm Buzzer Task (`buzzer_audio_task`)**:
+  - Initializes the BSP speaker codec via `bsp_audio_codec_speaker_init()` (`44.1 kHz` 16-bit mono I2S PDM TX), primes the software volume block once at startup (`MISRA-C Dir 4.12`), and immediately closes the codec (`esp_codec_dev_close`) so `i2s_channel_disable()` stops continuous `2.82 MHz` PDM bit-streaming/GDMA and releases the `ESP_PM_APB_FREQ_MAX` lock while silent.
+  - `buzzer_audio_task` is created once at startup and **parks indefinitely (`ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` — 0% CPU usage, zero wakeups)** while the system is in `INIT`, `NORMAL`, or `WARNING`.
   - When `update_buzzer_state()` detects a transition into `APP_STATE_CO2_ALARM` or `APP_STATE_PERIPH_FAULT`, it wakes `buzzer_audio_task` via `xTaskNotifyGive(s_buzzer_task_handle)`.
-  - While active, the task enables `BSP_FEATURE_SPEAKER` (`GPIO1`) and streams `2.45 kHz` 16-bit PCM bursts (`~185 ms ON / 185 ms OFF` for `CO2_ALARM`; `~93 ms ON / 90 ms OFF` rapid siren for `PERIPH_FAULT`). When the alarm clears, it flushes silence to the DMA ring buffer, disables the speaker PA, and returns to `portMAX_DELAY` sleep.
+  - On wake, the task opens `s_spk_codec`, drives `BSP_SPEAKER_EN` (`GPIO1 = HIGH` with pad readback check), and streams `2.45 kHz` 16-bit PCM bursts from a scratch TX buffer (`~185 ms ON / 185 ms OFF` for `CO2_ALARM`; `~93 ms ON / 90 ms OFF` rapid siren for `PERIPH_FAULT`). When the alarm clears, it flushes silence to the DMA ring buffer, disables `GPIO1` (`LOW` readback verified), closes `I2S0` (`esp_codec_dev_close`), and returns to `portMAX_DELAY` sleep.
 
 ---
 
@@ -373,9 +368,9 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Expected serial output on ESP-SensairShuttle:
 ```text
-I (...) ui_dash: WS2812 RGB status indicator initialized on GPIO27
+I (...) ui_dash: On-demand BSP Speaker buzzer task ready (I2S0 closed while idle)
 I (...) ESP-SensairShuttle: Display initialized with resolution 240x284
-I (...) ui_dash: 1.83" ST7789P3 LCD dashboard initialized (240x284)
+I (...) ui_dash: 1.83" ST7789P3 LCD 3-screen tileview initialized (240x284)
 I (...) relay_io: Initialized fail-safe relay on GPIO4 (state=DE-ENERGIZED/LOW, readback=OK)
 I (...) app_ctrl: === Post-Boot LP BIST Telemetry (8000005bh) ===
 I (...) app_ctrl: Post-boot BIST: PASS
@@ -392,11 +387,11 @@ I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1
 
 ### Exercise 1: High-CO2 Process Alarm Trip & Hysteresis Recovery
 
-1. Observe the 1.83" LCD in clean air: top banner is green (`NORMAL - SAFE`), `RELAY: CLOSED (1)` is green, RGB LED breathes green, and all 9 BIST/Audit badges (`LP:REG`..`HP:RAM`) are green.
+1. Observe the 1.83" LCD in clean air: top banner is green (`NORMAL - SAFE`), `RELAY: CLOSED (1)` is green, and all 9 BIST/Audit badges (`LP:REG`..`HP:RAM`) are green.
 2. Breathe gently onto the **ShuttleBoard-BME690** sensor on the back of the board.
 3. **Expected Result**:
-   - When `eCO2 >= 800 ppm`, the top banner turns amber (`CO2 WARNING`) and the RGB LED blinks amber while the relay stays closed.
-   - When `eCO2 >= 1000 ppm`, the top banner turns red (`CO2 ALARM - TRIP`), the RGB LED fast-blinks red, and the relay immediately trips open (`RELAY: OPEN (0)`, `GPIO4 = LOW`).
+   - When `eCO2 >= 800 ppm`, the top banner turns amber (`CO2 WARNING`) while the relay stays closed.
+   - When `eCO2 >= 1000 ppm`, the top banner turns red (`CO2 ALARM - TRIP`), the speaker sounds the `2.45 kHz` alarm pulse, and the relay immediately trips open (`RELAY: OPEN (0)`, `GPIO4 = LOW`).
    - Stop breathing on the sensor; once `eCO2 <= 850 ppm` (hysteresis recovery), the relay automatically re-energizes (`RELAY: CLOSED (1)`) and the banner returns to `NORMAL - SAFE`.
 
 ---

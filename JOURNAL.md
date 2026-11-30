@@ -19,6 +19,7 @@
   - [x] **Iteration 4 (`step-4-safety-supervisor`)**: Supervised QM application controller (`app_controller.c`, `app_controller.h`) exposing read-only LP/HP telemetry (`app_telemetry_t`: mailbox RX/TX counts, raw `LP_STATUS` hex masks, per-bit LP BIST flags, HP audit durations), eCO2 hysteresis control, relay cut-off, and Boot button (`GPIO28`) fault injection. Built cleanly with zero warnings (`esp_co2_safety_demo.bin`).
   - [x] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (`main/ui_dashboard.c`, `main/ui_dashboard.h` displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state), WS2812 RGB LED indicator (`GPIO27`), and fix `[ISS-012]` LP WDT reset latch in `main/ulp/main.c`.
   - [x] **Iteration 6 (`step-6-rainmaker-iiot`)**: Add `espressif/esp_rainmaker^1.17.0` and `espressif/rmaker_app_network^1.4.5` from registry, 8 MB `partitions.csv`, `main/iiot_rainmaker.c`/`.h` with BLE Assisted Claiming + Wi-Fi 6 provisioning, mobile push alerts (`esp_rmaker_raise_alert`), safety-clamped remote control (`app_controller_set_thresholds`), and a 2-screen swipeable LVGL `lv_tileview` UI (`Screen 1`: Main Safety Dashboard; `Screen 2` on left swipe: scannable `lv_qrcode` + Provisioning/Cloud status). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x262700`).
+  - [x] **Low-Power Milestone 1 (`lp-m1-hmi-cleanup`)**: Remove absent WS2812 RGB LED driver (`led_indicator`, `10 MHz` RMT + `100 Hz` gamma timer) and refactor `I2S0` PDM speaker codec (`s_spk_codec` in `main/ui_dashboard.c`) to open-on-alarm / close-on-clear with scratch TX buffer protection, releasing `ESP_PM_APB_FREQ_MAX` and stopping `2.82 MHz` circular GDMA while silent (`esp_co2_safety_demo.bin` size `0x25b850`).
 
 ---
 
@@ -306,15 +307,28 @@
      - `PROD-GAP-3` (`NC` mirror contact feedback GPIO) was reverted because no external relay is attached to the bare dev board and `CN4` Pin 1 (`EXT_IO2` / `GPIO5`) is hardwired to `PWR_CTRL` (`BSP_LCD_EN`) (`HW-IMP-4`).
      - `PROD-GAP-5` (`CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=40`) was kept at `40` (`~1.0 s`) because ESP-IDF's priority-23 `wifi` driver task preempts `main_task` (`prio:10`) for `~550 ms` during `esp_wifi_start()`; hardware LP+HP dual-channel relay cut-off is specified in `HW-IMP-3`.
 
+### [ISS-025] 200 mAh Battery Low-Power Milestone 1: Absent RGB LED Removal & On-Demand `I2S0` Codec Lifecycle (`esp_codec_dev` Pitfalls)
+- **Iteration**: Low-Power Milestone 1 (`M1`)
+- **Symptom / Power Drain**:
+  1. `bsp_led_indicator_create()` allocated a `10 MHz` RMT channel and ran a `10 ms` (`100 Hz`) gamma-breathing `esp_timer` on `GPIO27` despite no WS2812 RGB LED being populated on the board.
+  2. `buzzer_audio_init()` left `esp_codec_dev_open()` active permanently from boot, streaming `2.82 MHz` PDM zeroes via continuous circular AHB GDMA and holding `ESP_PM_APB_FREQ_MAX` / `ESP_PM_NO_LIGHT_SLEEP` locks even when no alarm was active.
+- **Root Cause & Implementation Pitfalls Caught**:
+  1. In `bsp_audio.c:65`, `bsp_audio_codec_speaker_init()` already calls `i2s_channel_enable(i2s_tx_chan)`, whereas `esp_codec_dev_close()` returns early without calling `i2s_channel_disable()` if `dev->output_opened == false`. Therefore, `buzzer_audio_init()` must prime `esp_codec_dev_open()` -> `esp_codec_dev_set_out_vol(100)` -> `esp_codec_dev_close()` once at boot to pre-allocate `dev->sw_vol` (satisfying MISRA-C Dir 4.12) and immediately call `i2s_channel_disable(i2s_tx_chan)`.
+  2. In `esp_codec_dev.c:281` (`audio_codec_sw_vol.c:79`), `sw_vol->process()` scales the passed PCM buffer **in-place** during `VOL_TRANSITION_TIME` fade-in after each `esp_codec_dev_open()`. Passing `s_buzzer_tone_pcm` directly across repeated `open`/`close` cycles would permanently zero out the start of the static tone array; copying `s_buzzer_tone_pcm` into a scratch `s_buzzer_tx_pcm` buffer before `esp_codec_dev_write()` preserves the reference waveform across unlimited alarm cycles.
+- **Fix / Rule**:
+  - Removed all `led_indicator` / WS2812 code from `main/ui_dashboard.c`, saving `~28 KB` of Flash (`0x262700` -> `0x25b850`) and eliminating `100 Hz` timer wakeups.
+  - Switched `buzzer_audio_task()` to open `s_spk_codec` only during `CO2_ALARM` / `PERIPH_FAULT` and close it cleanly (after flushing silence and verifying `GPIO1` `PA_CTL == 0` per `SR-13`) before parking on `ulTaskNotifyTake()`.
+
 ---
 
 ## 3. Hardware Pinout & Resource Allocation Reference (ESP-SensairShuttle)
 
-- **`GPIO2` (`BSP_I2C_SDA`) / `GPIO3` (`BSP_I2C_SCL`)**: Shared I2C bus for ShuttleBoard-BME690 (`0x76`) and external I2C header.
+- **`GPIO1` (`BSP_SPEAKER_EN`)**: `NS4150B` Class-D speaker amplifier enable (`PA_CTL`, `GPIO_MODE_INPUT_OUTPUT` with pad readback check).
+- **`GPIO2` (`BSP_I2C_SDA`) / `GPIO3` (`BSP_I2C_SCL`)**: Shared I2C bus for ShuttleBoard-BME690 (`0x76`) and LCD CST816S touch (`0x15`).
 - **`GPIO4`**: External 4-pin header — allocated to **Fail-Safe Relay Actuator** (`GPIO_MODE_INPUT_OUTPUT`, pull-down enabled, `HIGH = Energized/Normal`, `LOW = De-energized/Safe`).
-- **`GPIO5` (`BSP_LCD_EN`)**: Controls 1.83" LCD power (`PWR_CTRL`). **Do NOT use `GPIO5` as a general external IO.**
+- **`GPIO5` (`BSP_LCD_EN`)**: Controls 1.83" LCD & Audio 3.3V power rail (`PWR_CTRL` / `Q2`). **Do NOT use `GPIO5` as a general external IO.**
+- **`GPIO7` / `GPIO8`**: `I2S0` differential PDM speaker outputs (`DOUT=7`, `SPEAKER_N=8`; disabled when idle).
 - **`GPIO9` (`BM_SDO` / `BSP_BUTTON_BOOT_IO`)**: Selects BME690 I2C address (`LOW = 0x76`, `HIGH = 0x77`). Keep driven/pulled LOW during BME690 I2C initialization.
 - **`GPIO10` (`BM_CS`)**: Selects ShuttleBoard interface (`HIGH = I2C`, `LOW = SPI`). Must be driven HIGH for BME690 I2C operation.
 - **`GPIO23`..`GPIO26`**: 1.83" ST7789P3 SPI LCD (`DATA0=23`, `PCLK=24`, `CS=25`, `DC=26`).
-- **`GPIO27` (`BSP_LED_RGB_IO`)**: Addressable WS2812 RGB LED.
 - **`GPIO28`**: Boot / User function button on ESP-SensairShuttle v1.0 mainboard.
