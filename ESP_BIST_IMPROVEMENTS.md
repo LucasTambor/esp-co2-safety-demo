@@ -11,10 +11,10 @@
 
 | ID | Priority | Area | Summary | IEC 60730-1 Clause |
 | :--- | :---: | :--- | :--- | :--- |
-| **`IMP-1`** | **P0 (Validated)** | `BIST_HD_AUDIT_RAM` | Hardware DMA bus-master clock quiescing (`MODEM_SYSCON` & `PCR` GDMA) during live HP SRAM March-A | H.2.19.6 / FFI |
+| **`IMP-1`** | **P0 (Validated)** | `BIST_HD_AUDIT_RAM` | Do not gate `CLK_WIFIMAC_EN`. March free internal-heap blocks only. In-use Wi-Fi DMA buffers stay with the driver. The victim is the in-flight transaction | H.2.19.6 / FFI |
 | **`IMP-2`** | **P0** | Linker / `BIST_HD_AUDIT_RAM` | Expand HP RAM March span (`hd_ram_idf_span.ld.in`) to cover `.dram0.data`, `.dram0.bss`, `.sbss`, and upper SRAM heap regions | H.2.19.6 |
 | **`IMP-3`** | **P1** | `bist_ram.c` | Register-only self-test of `.dram0.safe_ram` (`backup_chunk[]` & `ram_test_stack[]`) prior to marching live RAM | H.2.19.6 |
-| **`IMP-4`** | **P1** | `bist_ram.c` / `bist_hd_audits.c` | Windowed / time-sliced `BIST_HD_AUDIT_RAM` (`K` partitions per lock window) to bound IRQ/DMA latency to `< 1 ms` | H.2.18.10.4 / FFI |
+| **`IMP-4`** | **P1** | `bist_ram.c` / `bist_hd_audits.c` | March free heap in 2 KB slices on the safe stack. No modem clock gate. One gap after the walk drops the agent below the Wi-Fi task | H.2.18.10.4 / FFI |
 | **`IMP-5`** | **P1** | `src/bist/Kconfig` | Gate `CONFIG_ESP_BIST_CPU_INSTRUCTION_TEST` out of OS-integrated Class B builds (`depends on !IDF_ESP_BIST_COMPONENT`) and enable `bist_pc_test()` (`H.2.18.10.2`) for LP companion | H.2.18.10.2 |
 | **`IMP-6`** | **P1** | `bist_flash.c` / `BIST_HD_AUDIT_FLASH` | Add periodic runtime CRC-32 for LP `.text`/`.rodata` and implement `BIST_HD_AUDIT_FLASH` for HP `.iram0.text` & Flash XIP | H.2.19.3.1 |
 | **`IMP-7`** | **P2** | `bist_cpu_csr_regs.c` | Non-destructive golden CRC-32 readback verification of locked PMP & PMA CSRs in `BIST_HD_AUDIT_CSR` | H.2.16.5 / FFI |
@@ -29,6 +29,8 @@
 
 ### 1.1 Problem Statement
 In `espressif/esp-bist`, the Host Diagnostics RAM Audit (`BIST_HD_AUDIT_RAM`) executes a destructive-with-restore **March-A** memory test (`bist_ram_test_march_a()`) over the live High-Performance (HP) internal SRAM span (`[_bist_hp_ram_start, _bist_hp_ram_end)`).
+
+The failure on a running system is a damaged hardware transaction, not a bad March A result. SPI LCD, I2S, and Wi-Fi/BLE DMA keep descriptors and payloads in this span. The march fills that memory with `0x00000000` / `0xFFFFFFFF` and then writes the pre-test snapshot back, so the transfer resumes on memory that no longer matches what the peripheral wrote. `bist_hd_platform_irq_lock()` already masks CPU interrupts for the whole call. That mask does not stop a bus master, and it stops the completion ISR from finishing the transfer.
 
 Currently, `bist_hd_audit_handle_diag()` in `src/bist/host/bist_hd_audits.c` protects the March-A execution using only OS scheduler preemption locking and CPU interrupt masking:
 
@@ -47,14 +49,14 @@ Currently, `bist_hd_audit_handle_diag()` in `src/bist/host/bist_hd_audits.c` pro
 #endif
 ```
 
-While `bist_hd_platform_preempt_lock()` and `bist_hd_platform_irq_lock()` prevent **CPU-initiated** accesses to `_heap_start.._end` (by switching `sp` to `.dram0.safe_ram` and masking `mstatus.MIE`), **they do not stop non-CPU hardware DMA bus masters**.
+`bist_hd_platform_preempt_lock()` suspends the scheduler and `bist_hd_platform_irq_lock()` masks CPU interrupts. Neither call switches `sp`. The March A implementation does that, onto `.dram0.safe_ram`, because the task stack is inside the span. Those two locks do not stop a non-CPU DMA bus master.
 
 Even when external PSRAM (`CONFIG_SPIRAM=y`) is enabled, three classes of DMA structures **must** remain in internal SRAM (`_heap_start.._end`) due to silicon bus architecture constraints:
 1. **Wi-Fi MAC & Baseband DMA (`libpp.a` / `libnet80211.a`)**: Only addresses internal SRAM (`0x40800000`–`0x4085FFFF`).
 2. **BLE Link-Layer Controller Baseband DMA (`bt_osi_mem_malloc_internal`)**: Allocates strictly via `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | MALLOC_CAP_DMA`.
 3. **General AHB GDMA Linked-List Descriptors (`gdma_link.c`)**: On `ESP32-C5` and `ESP32-C6` (which lack `SOC_NON_CACHEABLE_OFFSET_PSRAM`), all `gdma_link_list_item_t` nodes reside in internal SRAM.
 
-### 1.2 Three Failure Modes When DMA Runs Concurrent with `bist_ram_test_march_a()`
+### 1.2 How a Full-Span March Damages an In-Flight Transaction
 
 | Failure Mode | Hardware Mechanism | Observed Symptom |
 | :--- | :--- | :--- |
@@ -63,35 +65,42 @@ Even when external PSRAM (`CONFIG_SPIRAM=y`) is enabled, three classes of DMA st
 | **FM-3: Lost DMA Completion / Stale Buffer Restore** | A DMA engine updates a descriptor `owner` bit or writes payload bytes into a chunk after `backup_chunk[i] = start_addr[offset + i]` was already copied; at `restore_a:`, the CPU overwrites the new DMA data with the stale `backup_chunk[]` snapshot. | Corrupted network frames, dropped Wi-Fi/BLE connections, or stalled SPI/I2S DMA queues. |
 
 ### 1.3 Requirements (`REQ-BIST-DMA-1` .. `REQ-BIST-DMA-3`)
-1. **REQ-BIST-DMA-1 (Atomic Hardware Bus-Master Clock Quiescing)**: Before `bist_ram_test_march_a()` modifies any word in `[_bist_hp_ram_start, _bist_hp_ram_end)`, all non-CPU bus masters capable of accessing internal HP SRAM (Wi-Fi MAC/BB DMA, BLE MAC/BB DMA, 802.15.4 ZBMAC DMA, Modem Crypto/ETM DMA, and AHB/AXI GDMA) **shall** have their functional/bus clocks gated off without asserting any peripheral or modem reset bits (`PCR_*_RST_EN` or `MODEM_SYSCON_MODEM_RST_CONF_REG`).
-2. **REQ-BIST-DMA-2 (Pipeline & Bus-Matrix Drain Barrier)**: Immediately after clearing the DMA clock-enable bits and before backing up the first SRAM chunk, the platform layer **shall** execute `fence iorw, iorw` followed by `>= 4` `nop` cycles so any in-flight AHB/AXI burst beat completes its SRAM write.
-3. **REQ-BIST-DMA-3 (`.dram0.safe_ram` Storage for Saved Clock State)**: All variables holding the pre-audit clock-gate register snapshots **shall** be placed in `.dram0.safe_ram` so they are never overwritten while the stack/heap is marched.
+1. **REQ-BIST-DMA-1 (Do Not Stop a Live MAC)**: `CLK_WIFIMAC_EN` and `CLK_WIFI_APB_EN` **shall not** be cleared while a STA is associated. On ESP32-C5 that clock stop misses beacons until `bcn_timeout`, and restoring the bit does not repair the beacon state. SPI2, I2S, GDMA, baseband (`clk_wifibb_*`), and RF clocks **shall not** be gated either. No `PCR_*_RST_EN`.
+2. **REQ-BIST-DMA-2 (Do Not March an In-Use Block)**: A partition that overlaps an in-use internal-heap block **shall** be skipped. Wi-Fi RX/TX comes from `calloc_internal_wrapper()` (`MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL`) and lives in the march span while the driver holds it. Free blocks have no DMA owner and **shall** be marched in place: backup, write `0`, read `0`, write `0xFFFFFFFF`, read it, restore.
+3. **REQ-BIST-DMA-3 (Safe Stack and Backup)**: The backup words and the march stack **shall** live in `.dram0.safe_ram`, below `_bist_hp_ram_start`. `sp` moves there only after `esp_hw_stack_guard_monitor_stop()`. The guard interrupt is not masked by `portDISABLE_INTERRUPTS()`, and a context switch arms it again on the task stack.
 
-### 1.4 Validated Reference Implementation (Verified on `ESP32-C5` Hardware)
+### 1.4 Rejected Clock-Gate Sequence
+
+The sequence and the `bist_hd_platform_dma_quiesce()` sample below were run on ESP32-C5 and rejected. Clearing `CLK_WIFIMAC_EN` for each chunk, including with `WIFI_PS_NONE` and with baseband and RF left on, produced `wifi:bcn_timeout,ap_probe_send_start` and `state: run -> init`. The association then dropped and MQTT/DNS failed. The working rule is §1.3 and `IMP-4`. This sample is kept so the mask bits are not reused.
 
 ```mermaid
 sequenceDiagram
     participant Comp as LP Safety Companion
     participant HDA as HP Host Diagnostic Agent
     participant Plat as bist_hd_platform_dma_quiesce/resume
-    participant HW as MODEM_SYSCON & PCR Registers
-    participant March as bist_ram_test_march_a()
+    participant HW as MODEM_SYSCON Registers
+    participant March as one_partition
 
     Comp->>HDA: BIST_HD_MSG_DIAG_REQ (BIST_HD_AUDIT_RAM)
-    HDA->>HDA: bist_hd_platform_preempt_lock()
-    HDA->>HDA: irq_key = bist_hd_platform_irq_lock()
-    HDA->>Plat: bist_hd_platform_dma_quiesce()
-    Plat->>HW: Save PCR_GDMA/SPI2/I2S & MODEM_SYSCON_CLK_CONF* to .dram0.safe_ram
-    Plat->>HW: Clear DMA clock-enable bits (no reset asserted)
-    Plat->>HW: fence iorw, iorw + 4x nop bus drain
-    HDA->>March: bist_ram_test_march_a() (_heap_start .. sram_seg_end)
-    March-->>HDA: BIST_ESP_OK (all 2 KB chunks backed up, marched & restored)
-    HDA->>Plat: bist_hd_platform_dma_resume()
-    Plat->>HW: fence iorw, iorw + Restore PCR & MODEM_SYSCON clocks from .dram0.safe_ram
-    HDA->>HDA: bist_hd_platform_irq_unlock(irq_key)
-    HDA->>HDA: bist_hd_platform_preempt_unlock()
+    loop Each 2 KB partition
+        HDA->>HDA: irq_lock
+        alt SPI2_I2S_or_GDMA_still_busy
+            HDA->>HDA: irq_unlock and retry this partition
+        else Idle
+            HDA->>Plat: bist_hd_platform_dma_quiesce()
+            Plat->>HW: Save MODEM_SYSCON_CLK_CONF* to .dram0.safe_ram
+            Plat->>HW: Clear Wi-Fi/BLE MAC clocks only
+            Plat->>HW: fence iorw, iorw + 4x nop
+            HDA->>March: march and restore this partition
+            HDA->>Plat: bist_hd_platform_dma_resume()
+            Plat->>HW: Restore MODEM_SYSCON clocks
+            HDA->>HDA: irq_unlock
+        end
+    end
     HDA->>Comp: BIST_HD_MSG_DIAG_RSP (BIST_HD_STATUS_OK)
 ```
+
+SPI2, I2S, and GDMA clocks stay on. The full-span sample that cleared `PCR_GDMA_CLK_EN`, `PCR_SPI2_CLKM_EN`, and `PCR_I2S_TX_CLKM_EN` after the wait expired is retired. That path froze a transfer that had not finished.
 
 In `src/bist/host/idf/bist_hd_platform_idf.c`:
 ```c
@@ -101,15 +110,13 @@ In `src/bist/host/idf/bist_hd_platform_idf.c`:
 #include "soc/spi_reg.h"
 #include "soc/sha_reg.h"
 #include "soc/aes_reg.h"
+#include "soc/i2s_reg.h"
 #include "modem/reg_base.h"
 #include "modem/modem_syscon_reg.h"
 
 static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf;
 static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf1;
 static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_fo;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_gdma_conf;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_spi2_clkm;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_i2s_tx_clkm;
 
 #define BIST_MODEM_CLK_CONF_GATE_MASK  \
     (MODEM_SYSCON_CLK_DATA_DUMP_EN     | \
@@ -131,12 +138,10 @@ static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr
      MODEM_SYSCON_CLK_WIFI_APB_EN      | \
      MODEM_SYSCON_CLK_WIFIMAC_EN)
 
-IRAM_ATTR void bist_hd_platform_dma_quiesce(void)
+/* Returns false when SPI2, I2S, or GDMA is still in a transaction.
+ * Caller unlocks and retries the same partition. Clocks stay on. */
+IRAM_ATTR bool bist_hd_platform_dma_quiesce(void)
 {
-    /* Wait (< 1 ms) for any in-flight burst DMA transaction (SPI2 LCD, SHA-DMA,
-     * or AES-DMA) to finish before gating GDMA/SPI2 clocks. Check PCR_*_CLK_EN
-     * before reading peripheral status registers so an unclocked peripheral is
-     * never read on the APB bus. */
     uint32_t hw_wait_guard = 250000U;
     while (--hw_wait_guard > 0U) {
         bool spi_busy = ((REG_READ(PCR_SPI2_CONF_REG) & PCR_SPI2_CLK_EN) != 0U) &&
@@ -145,15 +150,17 @@ IRAM_ATTR void bist_hd_platform_dma_quiesce(void)
                         (REG_READ(SHA_BUSY_REG) != 0U);
         bool aes_busy = ((REG_READ(PCR_AES_CONF_REG) & PCR_AES_CLK_EN) != 0U) &&
                         ((REG_READ(AES_STATE_REG) & AES_STATE) == 1U);
-        if (!spi_busy && !sha_busy && !aes_busy) {
+        bool i2s_busy = ((REG_READ(PCR_I2S_CONF_REG) & PCR_I2S_CLK_EN) != 0U) &&
+                        ((REG_READ(I2S_STATE_REG(0)) & I2S_TX_IDLE) == 0U);
+        if (!spi_busy && !sha_busy && !aes_busy && !i2s_busy) {
             break;
         }
         __asm__ volatile("nop");
     }
+    if (hw_wait_guard == 0U) {
+        return false;
+    }
 
-    s_saved_pcr_gdma_conf   = REG_READ(PCR_GDMA_CONF_REG);
-    s_saved_pcr_spi2_clkm   = REG_READ(PCR_SPI2_CLKM_CONF_REG);
-    s_saved_pcr_i2s_tx_clkm = REG_READ(PCR_I2S_TX_CLKM_CONF_REG);
     s_saved_modem_clk_fo    = REG_READ(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG);
     s_saved_modem_clk_conf  = REG_READ(MODEM_SYSCON_CLK_CONF_REG);
     s_saved_modem_clk_conf1 = REG_READ(MODEM_SYSCON_CLK_CONF1_REG);
@@ -164,24 +171,17 @@ IRAM_ATTR void bist_hd_platform_dma_quiesce(void)
     REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,
               s_saved_modem_clk_conf & ~BIST_MODEM_CLK_CONF_GATE_MASK);
 
-    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm   & ~PCR_SPI2_CLKM_EN);
-    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm & ~PCR_I2S_TX_CLKM_EN);
-    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf   & ~PCR_GDMA_CLK_EN);
-
     __asm__ volatile("fence iorw, iorw\n"
                      "nop\n"
                      "nop\n"
                      "nop\n"
                      "nop\n" ::: "memory");
+    return true;
 }
 
 IRAM_ATTR void bist_hd_platform_dma_resume(void)
 {
     __asm__ volatile("fence iorw, iorw" ::: "memory");
-
-    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf);
-    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm);
-    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm);
 
     REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,          s_saved_modem_clk_conf);
     REG_WRITE(MODEM_SYSCON_CLK_CONF1_REG,         s_saved_modem_clk_conf1);
@@ -192,18 +192,18 @@ IRAM_ATTR void bist_hd_platform_dma_resume(void)
 
 ### 1.5 Hardware Validation Pitfalls: `WIFIMAC` vs. `WIFIBB` Clock Gating & Wi-Fi Modem Power Save (`WIFI_PS_NONE`)
 
-During long-duration Wi-Fi 6 (`802.11ax`, 2.4 GHz & 5 GHz) + ESP RainMaker mTLS testing on `ESP32-C5` with `BIST_HD_AUDIT_RAM` executing a `10 ms` full-memory March-A every `~250 ms`, two subtle hardware interactions were uncovered that **must** be respected by any upstream `bist_hd_platform_dma_quiesce()` implementation:
+During Wi-Fi 6 (`802.11ax`, 2.4 GHz and 5 GHz) plus ESP RainMaker on ESP32-C5, two clock-gate experiments failed. Neither result is a recipe for `bist_hd_platform_dma_quiesce()`. The working audit does not gate modem clocks.
 
 1. **Pitfall 1 — Gating PHY Baseband Clocks (`0x1FFU` `clk_wifibb_*` / `CLK_BTBB_EN`) While RF Front-End (`CLK_FE_*`) Is Active Causes TX Queue Lockup**:
    - **Symptom**: After ~60–80 seconds of active Wi-Fi traffic with `WIFI_PS_NONE`, outbound TCP/TLS writes (`mqtt_client`) and UDP DNS queries (`getaddrinfo()`) begin failing with `errno = 119` (`EINPROGRESS` poll write timeout) and `202` (`EAI_FAIL`), even though `WIFI_EVENT_STA_DISCONNECTED` never fires and RX beacons continue to arrive.
    - **Root Cause**: In `MODEM_SYSCON_CLK_CONF1_REG` (`components/soc/esp32c5/include/modem/modem_syscon_reg.h:420-550`), only **`MODEM_SYSCON_CLK_WIFIMAC_EN` (`BIT(9)`)**, **`MODEM_SYSCON_CLK_WIFI_APB_EN` (`BIT(10)`)**, **`MODEM_SYSCON_CLK_BTMAC_EN` (`BIT(18)`)**, and **`MODEM_SYSCON_CLK_BT_APB_EN` (`BIT(16)`)** clock the MAC DMA engines that master AHB read/write transactions to internal HP SRAM (`0x40800000..0x4085FFFF`).
    - Bits `0..8` (`0x1FFU`, `clk_wifibb_22m/40m/44m/80m/40x/80x/40x1/80x1/160x1_en`) and `BIT(17)` (`clk_btbb_en`) clock the **PHY Baseband OFDM/HE signal processor**, which sits between the RF Front-End (`CLK_FE_ADC_EN` / `CLK_FE_DAC_EN`, bits `11..15`, `19..21`) and the MAC internal FIFO—the baseband has **no** DMA bus master port to HP SRAM.
    - Halting `clk_wifibb_*` for `10 ms` while `CLK_FE_*` remains clocked desynchronizes the 802.11ax Baseband Clear Channel Assessment (CCA) / TX state machine from the RF Front-End, permanently wedging the Wi-Fi hardware TX queue until the interface is reset.
-   - **Rule**: `BIST_MODEM_CLK_CONF1_GATE_MASK` **must only gate the MAC/APB DMA clocks** (`MODEM_SYSCON_CLK_BTMAC_EN | MODEM_SYSCON_CLK_BT_APB_EN | MODEM_SYSCON_CLK_WIFI_APB_EN | MODEM_SYSCON_CLK_WIFIMAC_EN`) and **never** gate `clk_wifibb_*` (`0x1FFU`) or `MODEM_SYSCON_CLK_BTBB_EN`.
+   - **Result**: Leaving baseband and RF on does not make a MAC clock gate safe. `CLK_WIFIMAC_EN` itself is what the later STA run had to stop clearing. Do not gate `clk_wifibb_*` (`0x1FFU`) or `MODEM_SYSCON_CLK_BTBB_EN` either.
 
 2. **Pitfall 2 — `WIFI_PS_MIN_MODEM` DTIM Beacon Timeouts Across Periodic `10 ms` IRQ/MAC-Clock Masking Windows**:
    - **Symptom**: When `WIFI_PS_MIN_MODEM` (`pm type: 1`) is active, the radio sleeps for ~85% of the time and wakes up only for a narrow window every `102.4 ms` (`DTIM = 1`) to receive the AP beacon. After ~7–8 minutes (`t = 460.8 s`), repeated overlaps between the `10 ms` `BIST_HD_AUDIT_RAM` critical section (`mstatus.MIE = 0` + `WIFIMAC` clock gated) and the narrow DTIM beacon window cause `wifi:bcn_timeout,ap_probe_send_start` followed by a temporary disassociation (`state: run -> init (0xc800)`), aborting open TLS sockets with `errno = 113` (`ECONNABORTED`).
-   - **Rule**: When full-span `BIST_HD_AUDIT_RAM` (`~10 ms` lock window) is used alongside active Wi-Fi STA connectivity (until `IMP-4` windowed `< 1 ms` slicing is implemented upstream), applications should disable Wi-Fi modem power-save via `esp_wifi_set_ps(WIFI_PS_NONE)` and `CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n` while using the MAC-only `BIST_MODEM_CLK_CONF1_GATE_MASK` above.
+   - **Result**: `WIFI_PS_NONE` is already set in the demo, and the STA still lost beacons once `CLK_WIFIMAC_EN` was cleared per chunk. `listen_interval` applies only to `WIFI_PS_MAX_MODEM` and would make the loss worse. `esp_wifi_set_inactive_time()` only delays the disconnect. The audit that stayed associated does not gate the MAC clock and does not write in-use heap blocks (`IMP-4`).
 
 ---
 
@@ -239,15 +239,31 @@ Add a small inline-assembly, register-only (`t0`–`t4`) March-X self-test funct
 
 ---
 
-## `IMP-4`: Windowed / Time-Sliced `BIST_HD_AUDIT_RAM` (`CONFIG_ESP_BIST_HD_RAM_PARTITIONS_PER_SLICE`)
+## `IMP-4`: One-Partition March A Window (`bist_ram.c` / `bist_hd_audits.c`)
 
 ### Problem
-Currently, a single `BIST_HD_AUDIT_RAM` `DIAG_REQ` marches the entire HP SRAM span (`~127 KB`–`500 KB`) in one uninterrupted `irq_lock()` + `dma_quiesce()` critical section (`~9–15 ms` on `ESP32-C5`). While this works with a `25 ms` `IRQ_LATENCY` budget, applications with strict `< 2 ms` interrupt latency requirements or tight BLE audio/connection intervals cannot tolerate a `10 ms` interrupt-masking window.
+One `BIST_HD_AUDIT_RAM` `DIAG_REQ` marches the whole HP SRAM span inside a single `bist_hd_platform_irq_lock()` (`portSET_INTERRUPT_MASK_FROM_ISR()`) and a single clock gate. On ESP32-C5 that is about 10 ms. The lock is what damages the transaction:
+
+- SPI, I2S, and Wi-Fi completion ISRs cannot run, so a transfer that needed service inside the window is aborted by the driver or by the peer.
+- March A fills the live descriptor or payload with `0x00000000` / `0xFFFFFFFF` while the master is still fetching it.
+- The restore writes `backup_chunk[]` over bytes the master stored after the backup. The transaction's data is discarded.
+- Gating `PCR_GDMA_CLK_EN`, `PCR_SPI2_CLKM_EN`, and `PCR_I2S_TX_CLKM_EN` for the whole span freezes that transfer mid-beat. Restoring the enable bit does not rewind it to a clean boundary. The demo wrapper used to do this after a 250000-iteration wait even when `SPI_USR` was still set. That timeout-then-gate path is retired.
+
+`bist_ram_test_march_a()` walks every partition before it returns. The IRQ key is taken in `bist_hd_audit_handle_diag()` before the call, so a nested `portSET_INTERRUPT_MASK_FROM_ISR()` / `portCLEAR_INTERRUPT_MASK_FROM_ISR()` in an application wrapper cannot drop the mask. Blocking every interrupt again does not protect the transfer.
 
 ### Proposed Solution
-Add `CONFIG_ESP_BIST_HD_RAM_PARTITIONS_PER_SLICE` (default `0` = full span at once; e.g., `4` = `4 x 2 KB = 8 KB` per slice):
-- Maintain `static size_t __attribute__((section(".dram0.safe_ram"))) s_hp_march_offset;` in `bist_ram.c`.
-- On each `BIST_HD_AUDIT_RAM` `DIAG_REQ` (or between `K`-partition windows inside `bist_hd_audit_handle_diag()`), lock IRQs + quiesce DMA for only `K` partitions (`~0.6 ms` for `8 KB`), then resume DMA and unlock IRQs so pending radio and timer interrupts are serviced with `< 1 ms` latency.
+The caller in `bist_hd_audit_handle_diag()` already holds `bist_hd_platform_preempt_lock()` and `bist_hd_platform_irq_lock()` for the whole `bist_ram_test_march_a()` call. The march does not take or drop that lock per slice.
+
+1. `heap_caps_walk(MALLOC_CAP_INTERNAL)`. Skip every block with `used == true`. Clamp a free block to `[_bist_hp_ram_start, _bist_hp_ram_end)` and to a 4-byte alignment. Wi-Fi RX/TX from `calloc_internal_wrapper()` is in-use for as long as the driver holds it, so those bytes are not written.
+2. March each remaining free range in `CONFIG_ESP_BIST_HD_RAM_PARTITION_SIZE` slices (512 words, 2 KB) on the `.dram0.safe_ram` stack: copy the slice to `s_chunk_backup[]`, write `0`, read `0`, write `0xFFFFFFFF`, read it, copy the backup back. `esp_hw_stack_guard_monitor_stop()` runs before `sp` moves. The walk holds the heap lock, so this loop does not enable interrupts and does not resume the scheduler.
+3. Do not write `MODEM_SYSCON_CLK_*`. `CLK_WIFIMAC_EN` stays as the driver left it.
+4. After the walk returns, one gap: `portENABLE_INTERRUPTS()`, `xTaskResumeAll()`, set the running task's priority two steps down (`prio - 2`, 22 when the agent is 24), restore the previous priority, `vTaskSuspendAll()`, `portDISABLE_INTERRUPTS()`. The Wi-Fi task on this image is priority 23, so `xTaskResumeAll()` alone never switches to it.
+5. Return with the caller's scheduler suspension and interrupt mask still held. `bist_hd_platform_irq_unlock()` arms the stack guard again on the task stack.
+
+Free internal heap is tested on every audit. In-use blocks, including Wi-Fi DMA buffers and task stacks, are not tested again until they are freed. Before `esp_wifi_start()` most of the heap is free, so that earlier pass covers the bytes the driver later allocates. A stuck bit in a buffer the driver never frees is outside this runtime pass.
+
+### Demo Stand-In
+`__wrap_bist_ram_test_march_a()` in `main/app_controller.c` is the procedure above, linked with `--wrap=bist_ram_test_march_a`. `__real_bist_ram_test_march_a()` is not called. Backup, chunk index, result, and the 256-byte march stack are in `.dram0.safe_ram`. The ESP-BIST tree is unchanged.
 
 ---
 

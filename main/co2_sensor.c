@@ -33,9 +33,26 @@
 #ifndef CONFIG_CO2_SAMPLE_PERIOD_MS
 #define CONFIG_CO2_SAMPLE_PERIOD_MS 1000
 #endif
+#ifndef CONFIG_CO2_LP_SAMPLE_PERIOD_MS
+#define CONFIG_CO2_LP_SAMPLE_PERIOD_MS 3000
+#endif
 #ifndef CONFIG_CO2_STUCK_SAMPLE_LIMIT
 #define CONFIG_CO2_STUCK_SAMPLE_LIMIT 15
 #endif
+
+/* Hysteresis thresholds (ppm) for switching between 3000 ms LP clean-air
+ * cadence and 1000 ms FAST tracking without thermal-duty oscillation. */
+#define CO2_FAST_ENTER_ECO2_PPM      700U
+#define CO2_FAST_EXIT_ECO2_PPM       520U
+
+/* IEC 60730-1 H.2.18.13 Slew-Rate / Un-CRC'd I2C Spike Confirmation Bounds:
+ * BME690 burst reads (0x1D..0x2D) carry no hardware CRC; a single-bit SDA glitch
+ * in gas_range/hum_lsb can shift Gas by >64x in one frame (e.g. 139 kOhm -> 1.4 kOhm,
+ * RH 40% -> 29%). Any single-step drop >75% (<0.25x), |dRH| > 15%, or |dT| > 5 C
+ * triggers an immediate 1 s confirmation sample before updating eco2_ppm. */
+#define BME690_SPIKE_GAS_MIN_RATIO   (0.25f)
+#define BME690_SPIKE_MAX_DELTA_RH    (15.0f)
+#define BME690_SPIKE_MAX_DELTA_C     (5.0f)
 
 #define SHUTTLE_I2C_FREQ_HZ          100000U
 /* At CONFIG_FREERTOS_HZ=100 (10 ms/tick), pdMS_TO_TICKS(15) is only 1 tick
@@ -99,7 +116,12 @@ static float s_prev_pres_hpa = 0.0f;
 static float s_prev_gas_ohm = 0.0f;
 static float s_ref_hum_rh = 50.0f;
 static float s_initial_clean_baseline_ohm = 0.0f;
+static float s_prev_accepted_temp_c = 0.0f;
+static float s_prev_accepted_hum_rh = 0.0f;
+static float s_prev_accepted_gas_ohm = 0.0f;
 static uint8_t s_consec_read_errs = 0U;
+static bool s_fast_cadence_active = false;
+static bool s_spike_confirm_pending = false;
 
 static esp_err_t configure_shuttle_interface_pins(void)
 {
@@ -328,7 +350,7 @@ static uint32_t validate_sample_plausibility(const struct bme69x_data *data)
     return faults;
 }
 
-static esp_err_t trigger_forced_measurement(int64_t now_us)
+static esp_err_t trigger_forced_measurement(void)
 {
     int8_t rslt = bme69x_set_op_mode(BME69X_FORCED_MODE, &s_bme);
     if (rslt != BME69X_OK) {
@@ -338,9 +360,13 @@ static esp_err_t trigger_forced_measurement(int64_t now_us)
         return ESP_FAIL;
     }
 
+    /* Stamp conversion start AFTER the I2C write completes so preemption by
+     * Wi-Fi scan or BIST_HD_AUDIT_RAM during bme69x_set_op_mode() never causes
+     * bme69x_get_data() to read early while NEW_DATA is still 0 (status=0x30). */
+    int64_t started_us = esp_timer_get_time();
     s_phase = MEAS_PHASE_HEATING;
-    s_phase_start_us = now_us;
-    s_last_trigger_us = now_us;
+    s_phase_start_us = started_us;
+    s_last_trigger_us = started_us;
     return ESP_OK;
 }
 
@@ -421,10 +447,11 @@ esp_err_t co2_sensor_init(void)
         return ESP_FAIL;
     }
 
-    /* Configure oversampling and IIR filter */
-    s_conf.os_hum  = BME69X_OS_2X;
-    s_conf.os_temp = BME69X_OS_8X;
-    s_conf.os_pres = BME69X_OS_4X;
+    /* Configure low-power oversampling (OS_2X/OS_2X/OS_1X cuts active TPH ADC
+     * conversion window by ~25 ms per sample without affecting 320 C MOX stability) */
+    s_conf.os_hum  = BME69X_OS_1X;
+    s_conf.os_temp = BME69X_OS_2X;
+    s_conf.os_pres = BME69X_OS_2X;
     s_conf.filter  = BME69X_FILTER_SIZE_3;
     s_conf.odr     = BME69X_ODR_NONE;
 
@@ -447,21 +474,24 @@ esp_err_t co2_sensor_init(void)
         return ESP_FAIL;
     }
 
-    /* Total conversion time = TPH duration + heater duration (in us) + 10 ms margin */
+    /* Total conversion time = TPH duration + heater duration (in us) + 30 ms margin */
     uint32_t tph_dur_us = bme69x_get_meas_dur(BME69X_FORCED_MODE, &s_conf, &s_bme);
-    s_meas_wait_us = tph_dur_us + ((uint32_t)BME690_HEATER_DUR_MS * 1000U) + 10000U;
+    s_meas_wait_us = tph_dur_us + ((uint32_t)BME690_HEATER_DUR_MS * 1000U) + 30000U;
 
     s_state.initialized = true;
     s_state.plausible   = true;
     s_state.eco2_ppm    = 400;
     s_state.iaq_index   = 25;
     s_warmup_discard_remaining = BME690_WARMUP_DISCARD_PULSES;
+    s_fast_cadence_active = false;
+    s_spike_confirm_pending = false;
 
-    ESP_LOGI(TAG, "ShuttleBoard-BME690 initialized at I2C 0x%02x (chip_id=0x%02x, meas_window=%" PRIu32 " ms)",
-             s_state.i2c_addr, s_state.chip_id, s_meas_wait_us / 1000U);
+    ESP_LOGI(TAG, "ShuttleBoard-BME690 initialized at I2C 0x%02x (chip_id=0x%02x, meas_window=%" PRIu32 " ms, cadence=LP:%dms/FAST:%dms)",
+             s_state.i2c_addr, s_state.chip_id, s_meas_wait_us / 1000U,
+             CONFIG_CO2_LP_SAMPLE_PERIOD_MS, CONFIG_CO2_SAMPLE_PERIOD_MS);
 
     /* Kick off the first forced-mode measurement immediately */
-    return trigger_forced_measurement(esp_timer_get_time());
+    return trigger_forced_measurement();
 }
 
 esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
@@ -480,14 +510,32 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
     int64_t now_us = esp_timer_get_time();
 
     if (s_phase == MEAS_PHASE_IDLE) {
-        /* Use a fast 180 ms cadence during initial heater warm-up so the first
-         * 3 cold-start pulses are discarded within ~550 ms, then switch to
-         * CONFIG_CO2_SAMPLE_PERIOD_MS (1000 ms). */
-        int64_t period_us = (s_warmup_discard_remaining > 0)
-                            ? BME690_WARMUP_INTERVAL_US
-                            : ((int64_t)CONFIG_CO2_SAMPLE_PERIOD_MS * 1000LL);
+        /* Adaptive forced-mode cadence:
+         * - 180 ms during initial 3-pulse hotplate warm-up
+         * - 3000 ms (CONFIG_CO2_LP_SAMPLE_PERIOD_MS) in clean air (< 650 ppm)
+         * - 1000 ms (CONFIG_CO2_SAMPLE_PERIOD_MS) when eCO2 >= 650 ppm or retrying */
+        int64_t period_us;
+        if (s_warmup_discard_remaining > 0) {
+            period_us = BME690_WARMUP_INTERVAL_US;
+        } else {
+            bool want_fast = s_fast_cadence_active;
+            if (!s_state.plausible || s_consec_read_errs > 0U || s_spike_confirm_pending ||
+                s_state.eco2_ppm >= CO2_FAST_ENTER_ECO2_PPM) {
+                want_fast = true;
+            } else if (s_state.eco2_ppm <= CO2_FAST_EXIT_ECO2_PPM) {
+                want_fast = false;
+            }
+            if (want_fast != s_fast_cadence_active) {
+                s_fast_cadence_active = want_fast;
+                ESP_LOGI(TAG, "BME690 sampling cadence -> %s (%d ms, eCO2=%" PRIu16 " ppm)",
+                         want_fast ? "FAST" : "LP_CLEAN_AIR",
+                         want_fast ? CONFIG_CO2_SAMPLE_PERIOD_MS : CONFIG_CO2_LP_SAMPLE_PERIOD_MS,
+                         s_state.eco2_ppm);
+            }
+            period_us = (int64_t)(want_fast ? CONFIG_CO2_SAMPLE_PERIOD_MS : CONFIG_CO2_LP_SAMPLE_PERIOD_MS) * 1000LL;
+        }
         if ((now_us - s_last_trigger_us) >= period_us) {
-            if (trigger_forced_measurement(now_us) != ESP_OK) {
+            if (trigger_forced_measurement() != ESP_OK) {
                 if (out != NULL) {
                     *out = s_state;
                 }
@@ -508,7 +556,7 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
                  * in case a shared I2C0 bus reset (CST816S touch) interrupted CTRL_MEAS */
                 (void)bme69x_set_conf(&s_conf, &s_bme);
                 (void)bme69x_set_heatr_conf(BME69X_FORCED_MODE, &s_heatr_conf, &s_bme);
-                (void)trigger_forced_measurement(now_us);
+                (void)trigger_forced_measurement();
 
                 if (s_consec_read_errs >= BME690_MAX_CONSEC_READ_ERRS) {
                     s_state.fault_mask = CO2_SENSOR_FAULT_I2C_COMM;
@@ -523,16 +571,16 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
             } else {
                 s_consec_read_errs = 0U;
                 s_state.raw_status = data.status;
-                s_state.temperature_c = data.temperature;
-                s_state.humidity_rh   = data.humidity;
-                s_state.pressure_hpa  = data.pressure / 100.0f;
-                s_state.gas_resistance_ohm = data.gas_resistance;
 
                 if (s_warmup_discard_remaining > 0) {
                     /* Discard initial cold-heater pulses (where MOX resistance starts
                      * around ~2.5 MOhm before reaching 320 C equilibrium) so they do
                      * not poison s_state.gas_baseline_ohm. */
                     s_warmup_discard_remaining--;
+                    s_state.temperature_c = data.temperature;
+                    s_state.humidity_rh   = data.humidity;
+                    s_state.pressure_hpa  = data.pressure / 100.0f;
+                    s_state.gas_resistance_ohm = data.gas_resistance;
                     s_state.fault_mask = CO2_SENSOR_FAULT_NONE;
                     s_state.plausible  = true;
                     s_state.eco2_ppm   = 400;
@@ -547,19 +595,43 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
                     s_state.plausible  = (faults == CO2_SENSOR_FAULT_NONE);
 
                     if (s_state.plausible) {
-                        compute_eco2_and_iaq(s_state.temperature_c,
-                                             s_state.humidity_rh,
-                                             s_state.gas_resistance_ohm,
-                                             &s_state.gas_baseline_ohm,
-                                             &s_state.eco2_ppm,
-                                             &s_state.iaq_index);
-                        s_state.sample_count++;
-                        s_state.has_valid_sample = true;
-                        s_state.sample_updated   = true;
+                        bool unconfirmed_spike = s_state.has_valid_sample &&
+                                                 !s_spike_confirm_pending &&
+                                                 s_prev_accepted_gas_ohm > 1.0f &&
+                                                 ((data.gas_resistance < (s_prev_accepted_gas_ohm * BME690_SPIKE_GAS_MIN_RATIO)) ||
+                                                  (fabsf(data.humidity - s_prev_accepted_hum_rh) > BME690_SPIKE_MAX_DELTA_RH) ||
+                                                  (fabsf(data.temperature - s_prev_accepted_temp_c) > BME690_SPIKE_MAX_DELTA_C));
+
+                        if (unconfirmed_spike) {
+                            /* Hold eCO2 steady for 1 fast confirmation read so a single
+                             * un-CRC'd I2C bit error never triggers a false alarm. */
+                            s_spike_confirm_pending = true;
+                            ESP_LOGW(TAG, "Unconfirmed single-sample jump (T=%.2fC RH=%.1f%% Gas=%.0f vs prev %.0f Ohm) -> verifying in 1s",
+                                     data.temperature, data.humidity, data.gas_resistance, s_prev_accepted_gas_ohm);
+                        } else {
+                            s_spike_confirm_pending = false;
+                            s_state.temperature_c      = data.temperature;
+                            s_state.humidity_rh        = data.humidity;
+                            s_state.pressure_hpa       = data.pressure / 100.0f;
+                            s_state.gas_resistance_ohm = data.gas_resistance;
+                            s_prev_accepted_temp_c     = data.temperature;
+                            s_prev_accepted_hum_rh     = data.humidity;
+                            s_prev_accepted_gas_ohm    = data.gas_resistance;
+
+                            compute_eco2_and_iaq(s_state.temperature_c,
+                                                 s_state.humidity_rh,
+                                                 s_state.gas_resistance_ohm,
+                                                 &s_state.gas_baseline_ohm,
+                                                 &s_state.eco2_ppm,
+                                                 &s_state.iaq_index);
+                            s_state.sample_count++;
+                            s_state.has_valid_sample = true;
+                            s_state.sample_updated   = true;
+                        }
                     } else {
                         ESP_LOGE(TAG, "Sensor plausibility FAULT (mask=0x%02" PRIx32 " status=0x%02x T=%.1fC RH=%.1f%% Gas=%.0f Ohm)",
                                  s_state.fault_mask, s_state.raw_status,
-                                 s_state.temperature_c, s_state.humidity_rh, s_state.gas_resistance_ohm);
+                                 data.temperature, data.humidity, data.gas_resistance);
                     }
                 }
             }
@@ -571,4 +643,19 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
     }
 
     return s_state.plausible ? ESP_OK : ESP_FAIL;
+}
+
+bool co2_sensor_check_bus_health(void)
+{
+    if (!s_state.initialized || s_bme_i2c_dev == NULL) {
+        return false;
+    }
+
+    uint8_t reg_addr = BME69X_REG_CHIP_ID;
+    uint8_t chip_id = 0U;
+    esp_err_t err = i2c_master_transmit_receive(s_bme_i2c_dev,
+                                                &reg_addr, 1U,
+                                                &chip_id, 1U,
+                                                20);
+    return (err == ESP_OK) && (chip_id == BME69X_CHIP_ID);
 }

@@ -19,6 +19,10 @@
   - [x] **Iteration 4 (`step-4-safety-supervisor`)**: Supervised QM application controller (`app_controller.c`, `app_controller.h`) exposing read-only LP/HP telemetry (`app_telemetry_t`: mailbox RX/TX counts, raw `LP_STATUS` hex masks, per-bit LP BIST flags, HP audit durations), eCO2 hysteresis control, relay cut-off, and Boot button (`GPIO28`) fault injection. Built cleanly with zero warnings (`esp_co2_safety_demo.bin`).
   - [x] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (`main/ui_dashboard.c`, `main/ui_dashboard.h` displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state), WS2812 RGB LED indicator (`GPIO27`), and fix `[ISS-012]` LP WDT reset latch in `main/ulp/main.c`.
   - [x] **Iteration 6 (`step-6-rainmaker-iiot`)**: Add `espressif/esp_rainmaker^1.17.0` and `espressif/rmaker_app_network^1.4.5` from registry, 8 MB `partitions.csv`, `main/iiot_rainmaker.c`/`.h` with BLE Assisted Claiming + Wi-Fi 6 provisioning, mobile push alerts (`esp_rmaker_raise_alert`), safety-clamped remote control (`app_controller_set_thresholds`), and a 2-screen swipeable LVGL `lv_tileview` UI (`Screen 1`: Main Safety Dashboard; `Screen 2` on left swipe: scannable `lv_qrcode` + Provisioning/Cloud status). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x262700`).
+  - [x] **Low-Power Milestone 1 (`lp-m1-hmi-cleanup`)**: Remove absent WS2812 RGB LED driver (`led_indicator`, `10 MHz` RMT + `100 Hz` gamma timer) and refactor `I2S0` PDM speaker codec (`s_spk_codec` in `main/ui_dashboard.c`) to open-on-alarm / close-on-clear with scratch TX buffer protection, releasing `ESP_PM_APB_FREQ_MAX` and stopping `2.82 MHz` circular GDMA while silent (`esp_co2_safety_demo.bin` size `0x25b850`).
+  - [x] **Low-Power Milestone 2 (`lp-m2-core-sensor-pm`)**: Enable FFI-safe HP Dynamic Frequency Scaling (`160 MHz` active / `48 MHz` XTAL idle, `light_sleep_enable=false`, `CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n`, `CONFIG_PM_TICKLESS_IDLE_WAITI=y`), align `CONFIG_ULP_COPROC_RESERVE_MEM=16128` (`0x3F00`) for `.rtc.text` + PMP TOR lockdown, right-size LP/HP supervision cadence (`RUNTIME_INTERVAL_US=120000` -> `~135 ms`, `LP_WDT=250 ms`, `ckpt_loops=6` -> `~1.06 s` FTTI) with `GPIO28` `ANYEDGE` ISR capture, and add adaptive `3000 ms / 1000 ms` `BME690` sampling (`esp_co2_safety_demo.bin` size `0x262630`).
+  - [x] **Low-Power Milestone 3 (`lp-m3-ffi-lcd-sleep`)**: Replace `poll_user_button()` GPIO pin polling with pure `ANYEDGE` ISR + one-shot `2.5 s` `esp_timer` + lockless `dispatch_button_events()` (`main/app_controller.c`), and replace `LV_OPA_70` fake dimming with non-blocking LCD idle sleep (`lvgl_port_stop()`, ST7789 `DISPOFF + SLPIN`, `BME690` `CHIP_ID`-verified `Q2` rail gate, `GPIO28`/alarm wake) in `main/ui_dashboard.c` and `main/co2_sensor.c` (`esp_co2_safety_demo.bin` size `0x262b20`).
+  - [x] **Low-Power Milestone 4 (`lp-m4-wifi-rainmaker-pm`)**: Enable `WIFI_PS_MIN_MODEM`, `14 dBm` max TX power cap (`< 1C` on `200 mAh` cell), disconnected STA modem sleep, `3 min` BLE prov timeout, fast Wi-Fi scan, unused SoftAP/Enterprise/802.15.4/REPL pruning, single-batch delta/`180 s` RainMaker reporting (`main/iiot_rainmaker.c`), and direct `gpio_set_level(BSP_LCD_EN, ...)` `GPIO5` gate toggling without `gpio_config` conflict logs (`esp_co2_safety_demo.bin` size `0x2532c0`, `23%` free).
 
 ---
 
@@ -306,15 +310,80 @@
      - `PROD-GAP-3` (`NC` mirror contact feedback GPIO) was reverted because no external relay is attached to the bare dev board and `CN4` Pin 1 (`EXT_IO2` / `GPIO5`) is hardwired to `PWR_CTRL` (`BSP_LCD_EN`) (`HW-IMP-4`).
      - `PROD-GAP-5` (`CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=40`) was kept at `40` (`~1.0 s`) because ESP-IDF's priority-23 `wifi` driver task preempts `main_task` (`prio:10`) for `~550 ms` during `esp_wifi_start()`; hardware LP+HP dual-channel relay cut-off is specified in `HW-IMP-3`.
 
+### [ISS-025] 200 mAh Battery Low-Power Milestone 1: Absent RGB LED Removal & On-Demand `I2S0` Codec Lifecycle (`esp_codec_dev` Pitfalls)
+- **Iteration**: Low-Power Milestone 1 (`M1`)
+- **Symptom / Power Drain**:
+  1. `bsp_led_indicator_create()` allocated a `10 MHz` RMT channel and ran a `10 ms` (`100 Hz`) gamma-breathing `esp_timer` on `GPIO27` despite no WS2812 RGB LED being populated on the board.
+  2. `buzzer_audio_init()` left `esp_codec_dev_open()` active permanently from boot, streaming `2.82 MHz` PDM zeroes via continuous circular AHB GDMA and holding `ESP_PM_APB_FREQ_MAX` / `ESP_PM_NO_LIGHT_SLEEP` locks even when no alarm was active.
+- **Root Cause & Implementation Pitfalls Caught**:
+  1. In `bsp_audio.c:65`, `bsp_audio_codec_speaker_init()` already calls `i2s_channel_enable(i2s_tx_chan)`, whereas `esp_codec_dev_close()` returns early without calling `i2s_channel_disable()` if `dev->output_opened == false`. Therefore, `buzzer_audio_init()` must prime `esp_codec_dev_open()` -> `esp_codec_dev_set_out_vol(100)` -> `esp_codec_dev_close()` once at boot to pre-allocate `dev->sw_vol` (satisfying MISRA-C Dir 4.12) and immediately call `i2s_channel_disable(i2s_tx_chan)`.
+  2. In `esp_codec_dev.c:281` (`audio_codec_sw_vol.c:79`), `sw_vol->process()` scales the passed PCM buffer **in-place** during `VOL_TRANSITION_TIME` fade-in after each `esp_codec_dev_open()`. Passing `s_buzzer_tone_pcm` directly across repeated `open`/`close` cycles would permanently zero out the start of the static tone array; copying `s_buzzer_tone_pcm` into a scratch `s_buzzer_tx_pcm` buffer before `esp_codec_dev_write()` preserves the reference waveform across unlimited alarm cycles.
+- **Fix / Rule**:
+  - Removed all `led_indicator` / WS2812 code from `main/ui_dashboard.c`, saving `~28 KB` of Flash (`0x262700` -> `0x25b850`) and eliminating `100 Hz` timer wakeups.
+  - Switched `buzzer_audio_task()` to open `s_spk_codec` only during `CO2_ALARM` / `PERIPH_FAULT` and close it cleanly (after flushing silence and verifying `GPIO1` `PA_CTL == 0` per `SR-13`) before parking on `ulTaskNotifyTake()`.
+
+### [ISS-026] 200 mAh Battery Low-Power Milestone 2: FFI DFS/Tickless `WFI`, `lp_ram_seg` `0x80` PMP Alignment (`16128`), `~135 ms` BIST Cadence & Adaptive `BME690`
+- **Iteration**: Low-Power Milestone 2 (`M2`)
+- **Symptom / Linker & FFI Constraints**:
+  1. Enabling `CONFIG_PM_ENABLE=y` caused `esp_co2_safety_demo.elf section '.rtc.text' will not fit in region 'lp_ram_seg' (overflowed by 72 bytes)` when `CONFIG_ULP_COPROC_RESERVE_MEM=16240` (`0x3F70`).
+  2. Automatic PMU light sleep (`light_sleep_enable = true`) risks losing edge-triggered `PMU_LP_TRIGGER_HP` mailbox pulses during sleep transitions, switching `GPIO4` (relay) onto sleep mux, and saving/restoring locked PMP CSRs through DRAM.
+  3. Increasing LP supervision interval from `10 ms` to `120 ms` (`~135 ms` loop) could miss quick `< 120 ms` button taps if `GPIO28` were only polled once per `LP_STATUS`.
+- **Root Cause**:
+  1. `CONFIG_PM_ENABLE=y` links `sleep_modes.c`'s `.rtc.text` (`0x50` bytes, rounded up to `0x80` = `128 B` for ESP32-C5 PMP granularity) + `12 B` `.rtc.data` into HP `lp_ram_seg` above `CONFIG_ULP_COPROC_RESERVE_MEM`. With `16240` (`0x3F70`), `16 B` were wasted aligning up to `0x3F80`, leaving only `104 B` before `0x3FE8`.
+  2. In `esp_pm/Kconfig`, `CONFIG_PM_TICKLESS_IDLE_WAITI` defaults to `n`; without it, `FREERTOS_USE_TICKLESS_IDLE=y` does not suppress OS ticks when `light_sleep_enable = false`.
+- **Fix / Rule**:
+  1. Set `CONFIG_ULP_COPROC_RESERVE_MEM=16128` (`0x3F00`, exact `128-byte` PMP boundary) and `CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n` in `sdkconfig.defaults`. `ulp__lp_mbox_base` lands cleanly at `0x50003E00` (locked below by TOR PMP entries 11–12 with `592 B` LP stack), while `[0x50003F00, 0x50003F90)` accommodates HP `.rtc.text`/`.rtc.data` with zero alignment waste.
+  2. Enabled `CONFIG_PM_ENABLE=y`, `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`, `CONFIG_PM_TICKLESS_IDLE_WAITI=y`, and `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y`, calling `esp_pm_configure()` (`160 MHz` max / `48 MHz` XTAL min, `light_sleep_enable = false`). `esp_pm_impl_isr_hook()` automatically locks `160 MHz` on interrupt exit before `bist_hd_agent` audits run.
+  3. Set `RUNTIME_INTERVAL_US=120000` (`~135 ms` loop, incommensurate with `102.4 ms` Wi-Fi DTIM; `-81%` HP RAM March duty), `CONFIG_ESP_BIST_WDT_TIMEOUT_US=250000`, `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=6` (`~1.06 s` FTTI), `INITIAL_WARMUP_LOOPS=4`, `GPIO_INTR_ANYEDGE` ISR short-press capture on `GPIO28`, and adaptive `3000 ms` (`< 650 ppm`) / `1000 ms` (`>= 650 ppm`) `BME690` forced-mode sampling with `OS_2X/2X/1X`.
+
+### [ISS-027] 200 mAh Battery Low-Power Milestone 3: Pure Event-Driven `GPIO28` & FFI-Safe Non-Blocking LCD Idle Sleep
+- **Iteration**: Low-Power Milestone 3 (`M3`)
+- **Symptom / Risks Addressed**:
+  1. `screen_dim_service()` rendered an `LV_OPA_70` black LVGL rectangle that saved `0 mA` on the hardwired ST7789P3 IPS backlight while leaving `LVGL tick` (`200 Hz`) and `CST816S` touch polling (`33 Hz` on shared `I2C_NUM_0`) active continuously.
+  2. Calling `esp_lcd_panel_disp_sleep()` or `esp_lcd_panel_init()` directly on `main_task` blocks for `100 ms` (`vTaskDelay` inside `esp_lcd_panel_st7789.c:189/331`), and cutting `Q2` (`BSP_FEATURE_LCD = false`, `LCD_3V3 = 0V`) without stopping `lvgl_port` first triggers an `ESP_ERROR_CHECK` abort in `esp_lvgl_port_touch.c:127` or risks clamping shared `I2C_NUM_0` (`GPIO2`/`GPIO3`) via `CST816S` ESD diodes on V1.0 hardware (`HW-IMP-5`).
+  3. `poll_user_button()` still performed redundant `gpio_get_level()` checks on `main_task` despite `GPIO_INTR_ANYEDGE` handling edges.
+- **Fix / Rule**:
+  1. Replaced `poll_user_button()` in `main/app_controller.c` with `button_gpio_isr_handler()` (`GPIO_INTR_ANYEDGE`), a one-shot `2.5 s` `esp_timer` (`s_btn_hold_timer`, `0 Hz` when idle), and lockless `dispatch_button_events()` on `main_task` (preserving `SR-11` shadow FFI and notifying `ui_dashboard_notify_activity()`).
+  2. Implemented non-blocking `lcd_power_service()` (`LCD_PWR_ACTIVE` -> `LCD_PWR_SLEEPING` -> `LCD_PWR_WAKE_RAIL_WAIT` -> `LCD_PWR_WAKE_RST_WAIT` -> `LCD_PWR_WAKE_SLPOUT_WAIT`) in `main/ui_dashboard.c` (`CONFIG_CO2_LCD_IDLE_TIMEOUT_SEC=20`):
+     - Calls `lvgl_port_stop()` under `bsp_display_lock()` first, sends ST7789 `DISPOFF + SLPIN`, and probes `co2_sensor_check_bus_health()` (`20 ms` `CHIP_ID == 0x61` check on `I2C_NUM_0`) right after asserting `GPIO5 = HIGH` (`Q2` off). If V1.0 `CST816S` clamps `SDA`/`SCL`, `Q2` is restored within `< 5 ms` and safe controller sleep (`SLPIN + DISPOFF + lvgl_port_stop()`) is latched automatically.
+     - Runs `lcd_power_service()` before `update_buzzer_state()` so `Q2` (`LCD_3V3` + `AUDIO_3V3`) powers on immediately at `0 ms` before `NS4150B` wakes for an alarm, and steps through `20 ms + 20 ms + 120 ms` ST7789 wake intervals via `esp_timer_get_time()` with zero `vTaskDelay()` on `main_task`.
+
+### [ISS-028] 200 mAh Battery Low-Power Milestone 4: `WIFI_PS_MIN_MODEM`, `14 dBm` TX Cap, Batched Delta Reporting, Subsystem Pruning & `GPIO5` Conflict-Free Gate
+- **Iteration**: Low-Power Milestone 4 (`M4`)
+- **Symptom / Power & Hardware Observations**:
+  1. `esp_wifi_set_ps(WIFI_PS_NONE)` burned `~75–95 mA` continuous RX current, `CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n` kept the radio awake at `~80 mA` when the AP was offline, and `20 dBm` TX bursts exceeded `1.5C` (`> 300 mA`) on a `200 mAh` LiPo cell.
+  2. Calling `esp_rmaker_param_update_and_report()` three times in a row (`eCO2`, `IAQ`, `Temperature`) in `rmaker_report_work_fn()` sent `6` QoS1 mTLS packets every `30 s` (`esp_rmaker_param.c:1025-1037`).
+  3. During `M3` hardware verification (`terminals/4.txt`), `Q2` backlight rail off passed `BME690 I2C0 FFI PASS` cleanly, while `bsp_feature_enable(BSP_FEATURE_LCD, ...)` logged `W (...) gpio: conflict found for GPIO[5]` on each toggle because `bsp_feature_en.c` re-calls `gpio_config()`.
+- **Fix / Rule**:
+  1. Switched `main/iiot_rainmaker.c` to `esp_wifi_set_ps(WIFI_PS_MIN_MODEM)` and `esp_wifi_set_max_tx_power(56)` (`14.0 dBm`), paired with `CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=14`, `CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y`, `CONFIG_NETWORK_PROV_WIFI_STA_FAST_SCAN=y`, and `CONFIG_APP_NETWORK_PROV_TIMEOUT_PERIOD=3` (`3 min` BLE advertising cap).
+  2. Batched all non-TS RainMaker parameters via `esp_rmaker_param_update()` followed by a single `esp_rmaker_param_update_and_report(s_param_eco2_ppm, ...)` (cutting QoS1 packets from `6` to `1–2`), added `>= 50 ppm` eCO2 delta reporting (`10 s` min gap), preserved `0 ms` immediate push alerts on `WARNING` / `CO2_ALARM` / `PERIPH_FAULT`, and increased steady-state `CONFIG_CO2_IIOT_REPORT_PERIOD_SEC` to `180 s`.
+  3. Disabled unused `CONFIG_ESP_RMAKER_CONSOLE_ENABLED=n` (saving `4 KB` internal task stack + eliminating serial timeout warnings), `CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n`, `CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n`, and `CONFIG_IEEE802154_ENABLED=n` (`-63.6 KB` Flash: `0x262b20` -> `0x2532c0`).
+  4. Replaced runtime `bsp_feature_enable(BSP_FEATURE_LCD, ...)` calls in `main/ui_dashboard.c` with direct `gpio_set_level(BSP_LCD_EN, ...)` (`1 = OFF`, `0 = ON`) to eliminate `GPIO[5]` `gpio_config` conflict logs.
+
+### [ISS-029] False `CO2_ALARM` (`3765 ppm`, `Gas=1421 Ohm`) 10–25 s After `Q2` (`LCD_3V3`) Rail-Off Due to `CST816S` Brownout Glitching Shared `I2C_NUM_0` (`HW-IMP-5`)
+- **Iteration**: Post-M4 Hardware Verification (`terminals/4.txt` lines 5395–5421)
+- **Symptom**:
+  1. `20 s` after idle (`t = 100.5 s`), `Q2` (`LCD_3V3`) turned OFF and the `+2 ms` `co2_sensor_check_bus_health()` probe passed (`BME690 I2C0 FFI PASS`).
+  2. `16.7 s` later (`t = 117.2 s`), `BME690` logged `Transient BME690 read miss (rslt=2, status=0x30)`.
+  3. At `t = 126.4 s` (`Sample #40`), `BME690` reported `RH=29.1%` and `Gas=1421 Ohm` (`base=139274` -> `eCO2=3765 ppm`, tripping a false `CO2_ALARM`!), and `1.1 s` later (`Sample #41`, right after `Q2` turned back ON!) `BME690` immediately read `RH=40.4%`, `Gas=130346 Ohm` (`eCO2=429 ppm`).
+- **Root Cause**:
+  1. **Delayed `LCD_3V3` Capacitor Bleed Into `CST816S` Brownout (`HW-IMP-5`)**: Above `~2.65 V`, the white LED backlight discharges `LCD_3V3` rapidly, so at `+2 ms` `LCD_3V3` is still `~2.65 V` and the `CHIP_ID` probe passes. Below `2.65 V`, the backlight LEDs turn off (`Vf` cutoff) and `LCD_3V3` bleeds down slowly over `10–25 s` into `CST816S`'s `~1.4–1.7 V` brownout window while parasitic-powered from `SDA`/`SCL` pull-ups. The browning-out `CST816S` intermittently pulls `SDA` low during `bme69x_get_data()` (`0x1D..0x2D`), which has **no I2C packet CRC**—corrupting `hum_lsb` (`40.4% -> 29.1%`) and `gas_range` (`139 kOhm -> 1.4 kOhm`).
+  2. **Pre-Write `s_phase_start_us` Timestamp**: `trigger_forced_measurement()` previously stamped `s_phase_start_us` *before* `bme69x_set_op_mode()` with only a `10 ms` margin (`125 ms`), so a `10–15 ms` preemption by Wi-Fi scan or `BIST_HD_AUDIT_RAM` caused `bme69x_get_data()` to read while `NEW_DATA` was still `0` (`status=0x30`).
+- **Fix / Rule**:
+  1. **Strict Shared-Bus FFI (`main/ui_dashboard.c`)**: When `CST816S` touch is detected on shared `I2C_NUM_0` (`s_touch_handle != NULL`), latch `s_lcd_rail_gate_unsafe = true` at init so `Q2` (`LCD_3V3`) remains at a clean `3.3 V` during sleep (flushing a full `LV_OPA_COVER` black IPS screen + `lvgl_port_stop()` to stop `100 Hz` LVGL and `33 Hz` touch `I2C_NUM_0` polling); `Q2` is gated off only when `CST816S` is absent (`s_touch_handle == NULL`, or on future `HW-IMP-4`/`HW-IMP-5` hardware).
+  2. **Post-Write Conversion Timestamp & `30 ms` Margin (`main/co2_sensor.c`)**: Stamp `s_phase_start_us = esp_timer_get_time()` *after* `bme69x_set_op_mode()` returns and use a `30 ms` margin (`meas_window = 145 ms`), plus `700 / 520 ppm` cadence hysteresis.
+  3. **IEC 60730 `H.2.18.13` Single-Sample Spike Confirmation (`main/co2_sensor.c`)**: Any unphysical single-step jump (`gas_ohm < 0.25x` previous, `|dRH| > 15%`, or `|dT| > 5 C`) holds `eco2_ppm` steady and schedules an immediate `1 s` confirmation sample before accepting the jump.
+
 ---
 
 ## 3. Hardware Pinout & Resource Allocation Reference (ESP-SensairShuttle)
 
-- **`GPIO2` (`BSP_I2C_SDA`) / `GPIO3` (`BSP_I2C_SCL`)**: Shared I2C bus for ShuttleBoard-BME690 (`0x76`) and external I2C header.
+- **`GPIO1` (`BSP_SPEAKER_EN`)**: `NS4150B` Class-D speaker amplifier enable (`PA_CTL`, `GPIO_MODE_INPUT_OUTPUT` with pad readback check).
+- **`GPIO2` (`BSP_I2C_SDA`) / `GPIO3` (`BSP_I2C_SCL`)**: Shared I2C bus for ShuttleBoard-BME690 (`0x76`) and LCD CST816S touch (`0x15`).
 - **`GPIO4`**: External 4-pin header — allocated to **Fail-Safe Relay Actuator** (`GPIO_MODE_INPUT_OUTPUT`, pull-down enabled, `HIGH = Energized/Normal`, `LOW = De-energized/Safe`).
-- **`GPIO5` (`BSP_LCD_EN`)**: Controls 1.83" LCD power (`PWR_CTRL`). **Do NOT use `GPIO5` as a general external IO.**
+- **`GPIO5` (`BSP_LCD_EN`)**: Controls 1.83" LCD & Audio 3.3V power rail (`PWR_CTRL` / `Q2`). **Do NOT use `GPIO5` as a general external IO.**
+- **`GPIO7` / `GPIO8`**: `I2S0` differential PDM speaker outputs (`DOUT=7`, `SPEAKER_N=8`; disabled when idle).
 - **`GPIO9` (`BM_SDO` / `BSP_BUTTON_BOOT_IO`)**: Selects BME690 I2C address (`LOW = 0x76`, `HIGH = 0x77`). Keep driven/pulled LOW during BME690 I2C initialization.
 - **`GPIO10` (`BM_CS`)**: Selects ShuttleBoard interface (`HIGH = I2C`, `LOW = SPI`). Must be driven HIGH for BME690 I2C operation.
 - **`GPIO23`..`GPIO26`**: 1.83" ST7789P3 SPI LCD (`DATA0=23`, `PCLK=24`, `CS=25`, `DC=26`).
-- **`GPIO27` (`BSP_LED_RGB_IO`)**: Addressable WS2812 RGB LED.
 - **`GPIO28`**: Boot / User function button on ESP-SensairShuttle v1.0 mainboard.

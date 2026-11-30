@@ -56,12 +56,23 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
             address 0x76 (BME69X_I2C_ADDR_LOW).
 
     config CO2_SAMPLE_PERIOD_MS
-        int "Environmental Sensor Sampling Period (ms)"
+        int "Fast / Elevated-CO2 Sensor Sampling Period (ms)"
         range 200 10000
         default 1000
         help
-            Minimum interval in milliseconds between forced-mode BME690
-            environmental and gas resistance measurements.
+            Interval in milliseconds between forced-mode BME690 environmental
+            and gas resistance measurements when eCO2 >= 650 ppm or a transient
+            bus retry is active.
+
+    config CO2_LP_SAMPLE_PERIOD_MS
+        int "Low-Power Clean-Air Sensor Sampling Period (ms)"
+        range 1000 10000
+        default 3000
+        help
+            Interval in milliseconds between forced-mode BME690 measurements
+            while ambient air is clean (eCO2 < 650 ppm). Reduces 320 C MOX
+            hotplate average current by ~3x on 200 mAh battery power while
+            automatically accelerating to CONFIG_CO2_SAMPLE_PERIOD_MS on gas rise.
 
     config CO2_STUCK_SAMPLE_LIMIT
         int "Consecutive Identical Raw Samples Before Stuck-Sensor Fault"
@@ -114,21 +125,34 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
         default 28
         help
             Active-LOW user button on ESP-SensairShuttle v1.0 (GPIO28).
-            - Short press (< 1.5 s): Acknowledge / unlatch cleared CO2 alarm.
-            - Long press  (>= 3.0 s): Inject simulated HP host hang (checkpoint
+            - Short press (< 2.5 s): Wake sleeping LCD / Acknowledge cleared CO2 alarm.
+            - Long press  (>= 2.5 s): Inject simulated HP host hang (checkpoint
               starvation) to demonstrate LP companion WDT fail-safe reset.
+
+    config CO2_LCD_IDLE_TIMEOUT_SEC
+        int "LCD Idle Sleep Timeout in Normal State (seconds)"
+        range 5 3600
+        default 20
+        help
+            Seconds of touch/button inactivity in APP_STATE_NORMAL before the
+            HMI stops LVGL + CST816S touch I2C0 polling (lvgl_port_stop), puts
+            the ST7789P3 controller into SLPIN+DISPOFF, and gates LCD_3V3 (Q2)
+            if BME690 shared-I2C0 health verification passes. Any GPIO28 button
+            press or WARNING / CO2_ALARM / PERIPH_FAULT wakes the LCD immediately.
 
     menu "ESP RainMaker IIoT Cloud Configuration"
 
         config CO2_IIOT_REPORT_PERIOD_SEC
-            int "Periodic Cloud Telemetry Reporting Interval (seconds)"
+            int "Steady-State Cloud Heartbeat Reporting Interval (seconds)"
             range 10 3600
-            default 30
+            default 180
             help
-                Interval in seconds between periodic batched ESP RainMaker cloud
-                telemetry updates (eCO2, IAQ, Temperature, Humidity, BIST status).
-                Safety state transitions (WARNING, CO2_ALARM, PERIPH_FAULT) are
-                always reported immediately with mobile push alerts.
+                Steady-state heartbeat interval in seconds between batched ESP
+                RainMaker cloud telemetry updates when ambient air is stable.
+                Safety state transitions (WARNING, CO2_ALARM, PERIPH_FAULT,
+                NORMAL recovery) are always reported immediately (0 ms delay)
+                with mobile push alerts, and >= 50 ppm eCO2 shifts trigger
+                early delta updates.
 
     endmenu
 

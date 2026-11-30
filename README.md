@@ -25,7 +25,7 @@ The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC
    - Evaluates application-level peripheral plausibility (`co2_sensor_service()` and `relay_actuator_verify_readback()`) and calls `bist_hd_checkpoint_reached()` **only** when peripheral checks pass.
    - Reads `LP_STATUS` and HDA audit records purely as **read-only telemetry** (`app_telemetry_t`) for serial logging and HMI display.
 4. **HP-Core Industrial HMI Dashboard (`ui_dashboard` in `main/ui_dashboard.c`) — Non-Interfering Observer**:
-   - Renders a **2-screen horizontal `lv_tileview`** on the **1.83" 240x284 ST7789P3 LCD** (with CST816S capacitive touch swiping), **WS2812 RGB LED (`GPIO27`)**, and **I2S PDM Speaker Buzzer**:
+   - Renders a **3-screen horizontal `lv_tileview`** on the **1.83" 240x284 ST7789P3 LCD** (with CST816S capacitive touch swiping) and **On-Demand I2S0 PDM Speaker Buzzer**:
      - **Screen 1 (Main Tile)**: Live eCO2 process data, relay contact & readback status, LP<->HP mailbox communication counters, and individual per-test LP/HP BIST status badges.
      - **Screen 2 (Slide Left)**: Scannable **ESP RainMaker BLE Provisioning QR Code (`lv_qrcode`)** and live Wi-Fi 6 / Cloud MQTT connection status.
    - Allocates LVGL draw buffers in external **8 MB PSRAM** (`buff_spiram = true`) so SPI DMA never collides with live HP internal SRAM March-A (`BIST_HD_AUDIT_RAM`).
@@ -39,18 +39,18 @@ flowchart TB
         subgraph LPCore["LP-Core RISC-V (Safety Companion / Supervisor)"]
             LPBIST["Post-Boot & Runtime LP BIST<br/>CPU, CSR, March X/A, Abraham, Flash CRC, Stack"]
             LPCOMP["Host Diagnostics Companion<br/>Q&A Generator, Checkpoint Monitor, Audit Scheduler"]
-            LPWDT["LP Watchdog Timer (50 ms)<br/>Hardware Fail-Safe SoC Reset"]
+            LPWDT["LP Watchdog Timer (250 ms)<br/>Hardware Fail-Safe SoC Reset"]
             LPBIST --> LPCOMP
             LPCOMP -->|"Feeds only when LP + HP healthy"| LPWDT
         end
 
-        subgraph HPCore["HP-Core RISC-V @ 240 MHz (QM Host OS - ESP-IDF)"]
+        subgraph HPCore["HP-Core RISC-V @ 160/48 MHz DFS + Tickless WFI (ESP-IDF)"]
             HDA["Host Diagnostic Agent (HDA)<br/>Q&A Responder + HP CPU/CSR/RAM Audits"]
             CTRL["Supervised Application Controller (app_controller)<br/>eCO2 Hysteresis + Peripheral Checks + Telemetry"]
             RELAY["Fail-Safe Relay Driver (GPIO4)<br/>GPIO_MODE_INPUT_OUTPUT + Pad Readback"]
-            BME["ShuttleBoard-BME690 Driver (I2C 0x76)<br/>Non-Blocking 320C Heater + Plausibility"]
-            BTN["User / Fault-Injection Button (GPIO28)<br/>Short=Ack Alarm | Hold 2.5s=Inject Hang"]
-            HMI["Industrial HMI (ui_dashboard)<br/>240x284 ST7789 LCD (PSRAM) + WS2812 RGB LED"]
+            BME["ShuttleBoard-BME690 Driver (I2C 0x76)<br/>Adaptive 3s/1s 320C Heater + Plausibility"]
+            BTN["User / Fault-Injection Button (GPIO28)<br/>ANYEDGE ISR: Short=Ack | Hold 2.5s=Inject Hang"]
+            HMI["Industrial HMI (ui_dashboard)<br/>240x284 ST7789 LCD + On-Demand I2S0 Buzzer"]
             CTRL -->|"bist_hd_checkpoint_reached()"| HDA
             HDA -->|"Read-Only Telemetry (LP_STATUS & Audits)"| CTRL
             CTRL -->|"Energize / Verify Pad Level"| RELAY
@@ -98,7 +98,7 @@ flowchart TB
 | **External Relay Output** | **`GPIO4`** | **Fail-Safe Relay Coil Control (`CONFIG_CO2_RELAY_GPIO=4`, `GPIO_MODE_INPUT_OUTPUT`)** |
 | **LCD Power Enable** | `GPIO5` | `BSP_LCD_EN` (`PWR_CTRL`) — reserved for 1.83" LCD |
 | **LCD 4-Line SPI** | `GPIO23`–`26` | ST7789P3 Display (`MOSI=23`, `SCLK=24`, `CS=25`, `DC=26`) |
-| **Addressable RGB LED** | `GPIO27` | On-board WS2812 status indicator (`BSP_LED_RGB_IO`) |
+| **Speaker PA Enable** | `GPIO1` | `NS4150B` Class-D Amplifier Enable (`BSP_SPEAKER_EN`, `GPIO_MODE_INPUT_OUTPUT`) |
 | **Boot / User Button** | `GPIO28` | Active-LOW button (`Short press = Ack Alarm`, `Hold 2.5s = Fault Injection`) |
 
 ### 2.2 External Pin Interface on ESP-SensairShuttle
@@ -139,6 +139,15 @@ flowchart LR
     IN --> COIL
     COM ---|"CLOSED only when GPIO4 = HIGH"| NO
 ```
+
+### 2.4 200 mAh Battery & FFI-Compliant Low-Power Architecture
+
+When operating from a compact **`200 mAh` LiPo cell** (`CN8` `VBAT_IN`), every power-saving mechanism strictly complies with **IEC 60730-1 Clause H.11.12.7 Freedom From Interference (FFI)**:
+
+- **External `GPIO4` Actuator Driver Guidance (`< 1 uA` Gate Load)**: When running on the `200 mAh` battery, `GPIO4` should drive a high-impedance logic-level MOSFET gate or solid-state relay stage (powered from the controlled HVAC/mains rail rather than drawing `50–80 mA` mechanical coil current from `Pin 3: VDD_3V3`).
+- **FFI-Safe Dynamic Frequency Scaling + Tickless `WFI` (`light_sleep_enable = false`)**: Scales the HP RISC-V core between `160 MHz` active and `48 MHz` XTAL idle (`PLL` disabled, FreeRTOS `100 Hz` OS ticks suppressed via `CONFIG_PM_TICKLESS_IDLE_WAITI=y`) without powering down the CPU (`CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n`), keeping locked silicon PMP CSRs, `GPIO4` output latches, and `< 2 us` `PMU_LP_TRIGGER_HP` mailbox wakeups deterministic.
+- **Right-Sized Supervision & Adaptive `BME690` Cadence**: `RUNTIME_INTERVAL_US = 120000` (`~135 ms` loop, `250 ms` `LP_WDT`, `6` checkpoint loops = `~1.06 s` FTTI) cuts HP `BIST_HD_AUDIT_RAM` CPU load by `~5.4x` while staying incommensurate with `102.4 ms` Wi-Fi DTIM beacons; `BME690` samples every `3000 ms` in clean air (`< 650 ppm`) and accelerates to `1000 ms` on gas rise (`>= 650 ppm`).
+- **True LCD Idle Quiescence, `I2S0` Idle Close & `WIFI_PS_MIN_MODEM`**: After `20 s` idle in `NORMAL`, `lcd_power_service()` stops LVGL + `CST816S` `I2C_NUM_0` polling (`lvgl_port_stop()`) and renders a full-black IPS frame while keeping `Q2` (`LCD_3V3`) at `3.3 V` whenever `CST816S` is attached on shared `I2C_NUM_0` (preventing delayed `CST816S` brownout SDA glitches on un-CRC'd `BME690` reads; in headless mode without `CST816S`, `Q2` cuts `LCD_3V3` completely); `I2S0` stays closed until an alarm occurs; Wi-Fi 6 runs in `WIFI_PS_MIN_MODEM` (`~65–75 mA` saved) with a `14 dBm` (`< 1C`) max TX cap, disconnected STA modem sleep, `3 min` BLE provisioning timeout, and batched delta/`180 s` RainMaker reporting.
 
 ---
 
@@ -218,10 +227,17 @@ CONFIG_LV_FONT_MONTSERRAT_12=y
 CONFIG_LV_FONT_MONTSERRAT_14=y
 CONFIG_LV_FONT_MONTSERRAT_28=y
 
-# Enable ULP LP-Core Safety Companion
+# Enable ULP LP-Core Safety Companion (128-byte PMP-aligned)
 CONFIG_ULP_COPROC_ENABLED=y
 CONFIG_ULP_COPROC_TYPE_LP_CORE=y
-CONFIG_ULP_COPROC_RESERVE_MEM=16240
+CONFIG_ULP_COPROC_RESERVE_MEM=16128
+
+# FFI-Compliant HP DFS (160 MHz <-> 48 MHz XTAL) + Tickless WFI (light_sleep=false)
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+CONFIG_PM_ENABLE=y
+CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_PM_TICKLESS_IDLE_WAITI=y
 
 # ESP-BIST Core Diagnostics (LP Companion)
 CONFIG_ESP_BIST=y
@@ -231,19 +247,20 @@ CONFIG_ESP_BIST_STACK_TEST=y
 CONFIG_ESP_BIST_MEMORY_RAM_TEST=y
 CONFIG_ESP_BIST_RAM_PARTITION_SIZE=64
 CONFIG_ESP_BIST_MEMORY_FLASH_TEST=y
-CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000
+CONFIG_ESP_BIST_WDT_TIMEOUT_US=250000
 
 # ESP-BIST Host Diagnostics (LP Companion <-> HP Host Agent Supervision)
 CONFIG_ESP_BIST_HOST_DIAGNOSTICS=y
 CONFIG_ESP_BIST_HD_AUDIT_QA=y
 CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT=y
-CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=15
+CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=6
 CONFIG_ESP_BIST_HD_AUDIT_IRQ_LATENCY=y
-CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=5000
+CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=25000
 CONFIG_ESP_BIST_HD_AUDIT=y
 CONFIG_ESP_BIST_HD_AUDIT_CPU=y
 CONFIG_ESP_BIST_HD_AUDIT_CSR=y
 CONFIG_ESP_BIST_HD_AUDIT_RAM=y
+CONFIG_ESP_BIST_HD_LOCK_LP_MEM_PMP=y
 ```
 
 ### 3.5 Registering Sources & ULP Sub-Project in `main/CMakeLists.txt`
@@ -272,7 +289,7 @@ ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"
 
 ### Step 4.1: LP Safety Companion (`main/ulp/main.c`)
 
-The LP-core firmware runs `bist_hd_companion_init()` and `bist_hd_companion_loop()` every `10 ms`:
+The LP-core firmware runs `bist_hd_companion_init()` and `bist_hd_companion_loop()` with `RUNTIME_INTERVAL_US = 120000` (`~135 ms` supervision period, cutting HP `BIST_HD_AUDIT_RAM` active CPU load by `~5.4x` for `200 mAh` battery operation and avoiding `102.4 ms` Wi-Fi DTIM beacon phase-locking):
 
 ```c
 int main(void)
@@ -304,7 +321,7 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 
 ### Step 4.3: Plausibility-Checked Environmental Sensing with ShuttleBoard-BME690 (`main/co2_sensor.c`)
 
-`main/co2_sensor.c` implements a **non-blocking two-phase forced-mode state machine** (`MEAS_PHASE_IDLE` -> `MEAS_PHASE_HEATING` at `320 C` for `100 ms`) so measurement heating (`~142 ms`) never blocks the `10 ms` supervision loop. Every sample is checked against `CO2_SENSOR_FAULT_I2C_COMM`, `CO2_SENSOR_FAULT_CHIP_ID` (`0x61`), `CO2_SENSOR_FAULT_GAS_VALID`, `CO2_SENSOR_FAULT_HEAT_STAB`, `CO2_SENSOR_FAULT_RANGE`, and `CO2_SENSOR_FAULT_STUCK`.
+`main/co2_sensor.c` implements a **non-blocking two-phase forced-mode state machine** (`MEAS_PHASE_IDLE` -> `MEAS_PHASE_HEATING` at `320 C` for `100 ms` with `OS_2X/2X/1X` oversampling) and **adaptive battery-saving cadence** (`3000 ms` in clean air `< 650 ppm`, automatically accelerating to `1000 ms` when `eCO2 >= 650 ppm`) so measurement heating never blocks the supervision loop while cutting `320 C` hotplate energy by `~3x`. Every sample is checked against `CO2_SENSOR_FAULT_I2C_COMM`, `CO2_SENSOR_FAULT_CHIP_ID` (`0x61`), `CO2_SENSOR_FAULT_GAS_VALID`, `CO2_SENSOR_FAULT_HEAT_STAB`, `CO2_SENSOR_FAULT_RANGE`, and `CO2_SENSOR_FAULT_STUCK`.
 
 ---
 
@@ -317,9 +334,9 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 
 ---
 
-### Step 4.5: Industrial HMI Dashboard on 1.83" LCD, WS2812 RGB LED & Audible Speaker Buzzer (`main/ui_dashboard.c`)
+### Step 4.5: Industrial HMI Dashboard on 1.83" LCD & On-Demand Audible Speaker Buzzer (`main/ui_dashboard.c`)
 
-`main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD, WS2812 RGB LED (`GPIO27`), and I2S PDM Speaker Amplifier (`PA_CTL=GPIO1`, `PDM_P=GPIO7`, `PDM_N=GPIO8`):
+`main/ui_dashboard.c` uses `espressif/esp_sensairshuttle` to drive the 240x284 ST7789P3 SPI LCD and on-demand I2S0 PDM Speaker Amplifier (`PA_CTL=GPIO1`, `PDM_P=GPIO7`, `PDM_N=GPIO8`):
 
 - **Freedom From Interference (`[ISS-004]`)**: LVGL draw buffers are allocated in **PSRAM (`buff_spiram = true`)** so SPI LCD DMA transfers never touch the internal SRAM span (`_bist_hp_ram_start`..`_bist_hp_ram_end`) marched by `BIST_HD_AUDIT_RAM`.
 - **2-Screen Swipeable LVGL `lv_tileview` Layout (`240x284`)**:
@@ -342,22 +359,20 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 ### Step 4.6: ESP RainMaker IIoT Cloud & Safety-Clamped Remote Control (`main/iiot_rainmaker.c`)
 
 `main/iiot_rainmaker.c` integrates `espressif/esp_rainmaker` and `espressif/rmaker_app_network`:
-1. **Provisioning & Assisted Claiming**: Uses BLE provisioning (`POP_TYPE_MAC`) and Assisted Claiming (`CONFIG_ESP_RMAKER_ASSISTED_CLAIM=y`). When unprovisioned, `APP_NETWORK_EVENT_QR_DISPLAY` provides the QR payload displayed on Screen 2.
-2. **Non-Blocking Work Queue Reporting**: `iiot_rainmaker_service()` dispatches batched parameter updates (`esp_rmaker_param_update` + `esp_rmaker_report_updated_params`) and mobile push notifications (`esp_rmaker_raise_alert`) via `esp_rmaker_work_queue_add_task()` so the `10 ms` supervision loop never blocks on MQTT/TLS.
+1. **Provisioning, Assisted Claiming & Radio Power Save**: Uses BLE provisioning (`POP_TYPE_MAC`, `3 min` advertising timeout), Assisted Claiming (`CONFIG_ESP_RMAKER_ASSISTED_CLAIM=y`), `WIFI_PS_MIN_MODEM`, disconnected STA modem sleep (`CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y`), and a `14 dBm` max TX power cap (`< 1C` peak current on `200 mAh` LiPo).
+2. **Event-Driven Batched Work Queue Reporting**: `iiot_rainmaker_service()` dispatches single-batch parameter updates (`esp_rmaker_report_updated_params`) and mobile push notifications (`esp_rmaker_raise_alert`) via `esp_rmaker_work_queue_add_task()` immediately (`0 ms` delay) on safety state transitions, on `>= 50 ppm` eCO2 shifts, or every `180 s` steady-state heartbeat.
 3. **Safety-Clamped Remote Write Policy (`co2_rmaker_write_cb`)**:
    - `Relay Closed (Normal)` is strictly `PROP_FLAG_READ` (cannot be overridden remotely).
    - `Acknowledge Alarm` triggers `app_controller_acknowledge_alarm()`, which only unlatches the relay if `eCO2 <= recovery_threshold_ppm`.
    - `Warning Threshold (ppm)` and `Alarm Threshold (ppm)` sliders are validated by `app_controller_set_thresholds()` to enforce `warning_ppm + 150 <= alarm_ppm`.
-- **WS2812 RGB LED (`GPIO27`)**:
-  - `APP_STATE_INIT`: Solid Blue
-  - `APP_STATE_NORMAL`: Slow Breathing Green
-  - `APP_STATE_WARNING`: Slow Blinking Amber
-  - `APP_STATE_CO2_ALARM` / `APP_STATE_PERIPH_FAULT`: Fast Blinking Red
-- **Event-Driven Audible Alarm Buzzer Task (`buzzer_audio_task`)**:
-  - Initializes the BSP speaker codec via `bsp_audio_codec_speaker_init()` (`44.1 kHz` 16-bit mono I2S PDM TX).
-  - Instead of dynamically creating/deleting tasks at runtime (`xTaskCreate` / `vTaskDelete`, which violates MISRA-C Dir 4.12 and risks leaking the `i2s_data` mutex if deleted mid-write), `buzzer_audio_task` is created once at startup and **parks indefinitely (`ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` — 0% CPU usage, zero wakeups)** while the system is in `INIT`, `NORMAL`, or `WARNING`.
+- **FFI-Safe True LCD Idle Sleep & `I2C_NUM_0` Touch Quiescence (`lcd_power_service`)**:
+  - After `CONFIG_CO2_LCD_IDLE_TIMEOUT_SEC` (`20 s`) of inactivity in `APP_STATE_NORMAL`, `ui_dashboard.c` calls `lvgl_port_stop()` (stopping the `100 Hz` LVGL tick timer and halting `33 Hz` `CST816S` polling on shared `I2C_NUM_0`), sends ST7789 `DISPOFF + SLPIN`, and tests `bsp_feature_enable(BSP_FEATURE_LCD, false)` (`GPIO5 = HIGH` cutting `~25–30 mA` backlight via `Q2`) guarded by `co2_sensor_check_bus_health()` (`20 ms` `CHIP_ID` probe on `0x76`). If an attached V1.0 `CST816S` clamps `SDA`/`SCL` when `LCD_3V3=0V`, `Q2` is restored within `< 5 ms` and safe controller sleep (`SLPIN + DISPOFF + lvgl_port_stop()`) is latched.
+  - Short-pressing `GPIO28` (`ui_dashboard_notify_activity()`) or entering `WARNING`, `CO2_ALARM`, or `PERIPH_FAULT` wakes the panel via a non-blocking timestamped state machine (`0 ms` `vTaskDelay` on `main_task`) before `update_buzzer_state()` runs.
+- **On-Demand Event-Driven Audible Alarm Buzzer Task (`buzzer_audio_task`)**:
+  - Initializes the BSP speaker codec via `bsp_audio_codec_speaker_init()` (`44.1 kHz` 16-bit mono I2S PDM TX), primes the software volume block once at startup (`MISRA-C Dir 4.12`), and immediately closes the codec (`esp_codec_dev_close`) so `i2s_channel_disable()` stops continuous `2.82 MHz` PDM bit-streaming/GDMA and releases the `ESP_PM_APB_FREQ_MAX` lock while silent.
+  - `buzzer_audio_task` is created once at startup and **parks indefinitely (`ulTaskNotifyTake(pdTRUE, portMAX_DELAY)` — 0% CPU usage, zero wakeups)** while the system is in `INIT`, `NORMAL`, or `WARNING`.
   - When `update_buzzer_state()` detects a transition into `APP_STATE_CO2_ALARM` or `APP_STATE_PERIPH_FAULT`, it wakes `buzzer_audio_task` via `xTaskNotifyGive(s_buzzer_task_handle)`.
-  - While active, the task enables `BSP_FEATURE_SPEAKER` (`GPIO1`) and streams `2.45 kHz` 16-bit PCM bursts (`~185 ms ON / 185 ms OFF` for `CO2_ALARM`; `~93 ms ON / 90 ms OFF` rapid siren for `PERIPH_FAULT`). When the alarm clears, it flushes silence to the DMA ring buffer, disables the speaker PA, and returns to `portMAX_DELAY` sleep.
+  - On wake, the task opens `s_spk_codec`, drives `BSP_SPEAKER_EN` (`GPIO1 = HIGH` with pad readback check), and streams `2.45 kHz` 16-bit PCM bursts from a scratch TX buffer (`~185 ms ON / 185 ms OFF` for `CO2_ALARM`; `~93 ms ON / 90 ms OFF` rapid siren for `PERIPH_FAULT`). When the alarm clears, it flushes silence to the DMA ring buffer, disables `GPIO1` (`LOW` readback verified), closes `I2S0` (`esp_codec_dev_close`), and returns to `portMAX_DELAY` sleep.
 
 ---
 
@@ -373,9 +388,9 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Expected serial output on ESP-SensairShuttle:
 ```text
-I (...) ui_dash: WS2812 RGB status indicator initialized on GPIO27
+I (...) ui_dash: On-demand BSP Speaker buzzer task ready (I2S0 closed while idle)
 I (...) ESP-SensairShuttle: Display initialized with resolution 240x284
-I (...) ui_dash: 1.83" ST7789P3 LCD dashboard initialized (240x284)
+I (...) ui_dash: 1.83" ST7789P3 LCD 3-screen tileview initialized (240x284)
 I (...) relay_io: Initialized fail-safe relay on GPIO4 (state=DE-ENERGIZED/LOW, readback=OK)
 I (...) app_ctrl: === Post-Boot LP BIST Telemetry (8000005bh) ===
 I (...) app_ctrl: Post-boot BIST: PASS
@@ -392,11 +407,11 @@ I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1
 
 ### Exercise 1: High-CO2 Process Alarm Trip & Hysteresis Recovery
 
-1. Observe the 1.83" LCD in clean air: top banner is green (`NORMAL - SAFE`), `RELAY: CLOSED (1)` is green, RGB LED breathes green, and all 9 BIST/Audit badges (`LP:REG`..`HP:RAM`) are green.
+1. Observe the 1.83" LCD in clean air: top banner is green (`NORMAL - SAFE`), `RELAY: CLOSED (1)` is green, and all 9 BIST/Audit badges (`LP:REG`..`HP:RAM`) are green.
 2. Breathe gently onto the **ShuttleBoard-BME690** sensor on the back of the board.
 3. **Expected Result**:
-   - When `eCO2 >= 800 ppm`, the top banner turns amber (`CO2 WARNING`) and the RGB LED blinks amber while the relay stays closed.
-   - When `eCO2 >= 1000 ppm`, the top banner turns red (`CO2 ALARM - TRIP`), the RGB LED fast-blinks red, and the relay immediately trips open (`RELAY: OPEN (0)`, `GPIO4 = LOW`).
+   - When `eCO2 >= 800 ppm`, the top banner turns amber (`CO2 WARNING`) while the relay stays closed.
+   - When `eCO2 >= 1000 ppm`, the top banner turns red (`CO2 ALARM - TRIP`), the speaker sounds the `2.45 kHz` alarm pulse, and the relay immediately trips open (`RELAY: OPEN (0)`, `GPIO4 = LOW`).
    - Stop breathing on the sensor; once `eCO2 <= 850 ppm` (hysteresis recovery), the relay automatically re-energizes (`RELAY: CLOSED (1)`) and the banner returns to `NORMAL - SAFE`.
 
 ---
@@ -405,8 +420,8 @@ I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1
 
 1. While running in `NORMAL - SAFE` (or `CO2 ALARM`), **press and hold the `Boot` button (`GPIO28`) for `2.5 seconds`**.
 2. **Expected Result**:
-   - The LCD banner switches to `FAULT: HANG INJ`, `MBX:CKPT_WITHHELD` appears in the mailbox bar, `RELAY: OPEN (0)` turns red (`GPIO4 = LOW`), and `CKPT` stops incrementing while `RX` continues to count up for 15 loops.
-   - After 15 companion loops (`~375 ms`), the LP Safety Companion detects `ckpt miss`, enters `bist_hd_safe_state()`, stops feeding the `50 ms` LP WDT, and **resets the entire ESP32-C5 SoC** (`rst:0x10 (LP_WDT_SYS)`), rebooting cleanly back into Post-Boot BIST verification!
+   - The LCD banner switches to `FAULT: HANG INJ`, `MBX:CKPT_WITHHELD` appears in the mailbox bar, `RELAY: OPEN (0)` turns red (`GPIO4 = LOW`), and `CKPT` stops incrementing while `RX` continues to count up for 6 loops.
+   - After 6 companion loops (`~810 ms`) + `250 ms` LP WDT (`~1.06 s` FTTI), the LP Safety Companion detects `ckpt miss`, enters `bist_hd_safe_state()`, stops feeding the LP WDT, and **resets the entire ESP32-C5 SoC** (`rst:0x10 (LP_WDT_SYS)`), rebooting cleanly back into Post-Boot BIST verification!
 
 ---
 

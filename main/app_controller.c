@@ -18,16 +18,7 @@
 #include "freertos/task.h"
 #include "bist_hd_agent.h"
 #include "bist_hd_protocol.h"
-#ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
-#include "esp_attr.h"
-#include "soc/soc.h"
-#include "soc/pcr_reg.h"
-#include "soc/spi_reg.h"
-#include "soc/sha_reg.h"
-#include "soc/aes_reg.h"
-#include "modem/reg_base.h"
-#include "modem/modem_syscon_reg.h"
-#endif
+#include "ui_dashboard.h"
 
 #ifndef CONFIG_CO2_WARNING_THRESHOLD_PPM
 #define CONFIG_CO2_WARNING_THRESHOLD_PPM 800
@@ -43,7 +34,7 @@
 #endif
 
 #define MAILBOX_TIMEOUT_MS          10000
-#define INITIAL_WARMUP_LOOPS        10
+#define INITIAL_WARMUP_LOOPS        4
 #define BUTTON_DEBOUNCE_US          30000LL    /* 30 ms debounce */
 #define BUTTON_LONG_PRESS_US        2500000LL  /* 2.5 s hold -> Fault Injection */
 
@@ -56,10 +47,13 @@ static app_telemetry_t s_tel = {0};
 static app_safety_shadow_t s_shadow = {0};
 static int64_t s_last_lp_rx_time_us = 0;
 
-/* Button polling state (Active-LOW on GPIO28) */
-static bool s_btn_pressed = false;
-static bool s_btn_long_handled = false;
+/* Pure event-driven GPIO28 state (ANYEDGE ISR + one-shot 2.5s timer + lockless flags) */
+static esp_timer_handle_t s_btn_hold_timer = NULL;
 static int64_t s_btn_press_start_us = 0;
+static volatile bool s_btn_down = false;
+static volatile bool s_btn_long_fired = false;
+static volatile bool s_btn_long_event = false;
+static volatile uint32_t s_btn_short_event_ms = 0U;
 static bool s_ack_requested = false;
 
 /*
@@ -92,127 +86,6 @@ static bool verify_safety_shadow(void)
     }
     return true;
 }
-
-#ifdef CONFIG_ESP_BIST_HD_AUDIT_RAM
-/*
- * Full-Memory HP RAM March-A Hardware DMA Clock-Gating Wrapper ([ISS-023])
- *
- * Why this is required for safety-critical full-memory March-A on ESP32-C5:
- *  - BIST_HD_AUDIT_RAM marches the entire internal SRAM heap (_heap_start to
- *    ORIGIN(sram_seg) + LENGTH(sram_seg)) with CPU interrupts masked.
- *  - However, masking CPU interrupts (mstatus.MIE = 0) does NOT pause hardware
- *    DMA masters (Wi-Fi 6 MAC/BB DMA, BLE Baseband Link-Layer DMA, and AHB GDMA
- *    for SPI2 LCD / I2S0 Speaker / UHCI / AES / SHA), whose descriptor rings
- *    and RX/TX buffers reside in internal SRAM (_heap_start.._end).
- *  - By intercepting bist_ram_test_march_a() via -Wl,--wrap=bist_ram_test_march_a
- *    and gating the MODEM_SYSCON and PCR GDMA clock-enable bits while leaving
- *    reset bits untouched, all hardware DMA state machines freeze in place
- *    during the March-A test and resume transparently once all RAM chunks are
- *    restored.
- *  - Saved register values are stored in .dram0.safe_ram (below _heap_start)
- *    so they are never overwritten while the stack and heap are marched.
- */
-extern int __real_bist_ram_test_march_a(void);
-
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_conf1;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_modem_clk_fo;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_gdma_conf;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_spi2_clkm;
-static volatile uint32_t __attribute__((section(".dram0.safe_ram"))) s_saved_pcr_i2s_tx_clkm;
-
-/* Mask of MODEM_SYSCON_CLK_CONF_REG DMA-capable clocks to gate during March-A
- * (Data Dump, Modem Sec ECB/CCM/BAH/APB, Zigbee MAC/APB, ETM).
- * Note: BIT(30) (CLK_BLE_TIMER_EN) is intentionally kept running so the BLE
- * sleep/link timer maintains accurate time across the march window. */
-#define BIST_MODEM_CLK_CONF_GATE_MASK  \
-    (MODEM_SYSCON_CLK_DATA_DUMP_EN   | \
-     MODEM_SYSCON_CLK_MODEM_SEC_EN   | \
-     MODEM_SYSCON_CLK_MODEM_SEC_APB_EN | \
-     MODEM_SYSCON_CLK_MODEM_SEC_BAH_EN | \
-     MODEM_SYSCON_CLK_MODEM_SEC_CCM_EN | \
-     MODEM_SYSCON_CLK_MODEM_SEC_ECB_EN | \
-     MODEM_SYSCON_CLK_ZBMAC_EN       | \
-     MODEM_SYSCON_CLK_ZB_APB_EN      | \
-     MODEM_SYSCON_CLK_ETM_EN)
-
-/* Mask of MODEM_SYSCON_CLK_CONF1_REG Wi-Fi 6 & BLE MAC DMA clocks.
- * Note: Only gate the MAC/APB DMA clocks (WIFIMAC, WIFI_APB, BTMAC, BT_APB) that
- * master AHB DMA transfers to HP SRAM. Do NOT gate the PHY Baseband clocks
- * (0x1FFU clk_wifibb_* or CLK_BTBB_EN) while the RF Front-End (CLK_FE_*) is active,
- * as halting WIFIBB mid-symbol desynchronizes 802.11ax CCA/TX state from the RF FE. */
-#define BIST_MODEM_CLK_CONF1_GATE_MASK \
-    (MODEM_SYSCON_CLK_BTMAC_EN       | \
-     MODEM_SYSCON_CLK_BT_APB_EN      | \
-     MODEM_SYSCON_CLK_WIFI_APB_EN    | \
-     MODEM_SYSCON_CLK_WIFIMAC_EN)
-
-IRAM_ATTR int __wrap_bist_ram_test_march_a(void)
-{
-    /* 0. Wait (< 1 ms) for any in-flight burst DMA transaction (SPI2 LCD,
-     *    SHA-DMA, or AES-DMA) to complete before gating clocks and marching SRAM.
-     *    Note 1: Do NOT wait on I2S0 PDM TX's circular GDMA ring (bsp_audio_init
-     *    keeps an I2S TX GDMA channel parked=0 continuously for zero-pop audio)
-     *    — I2S TX is safely frozen in place via PCR_I2S_TX_CLKM_EN below.
-     *    Note 2: Check PCR_SHA_CLK_EN / PCR_AES_CLK_EN before reading SHA_BUSY_REG /
-     *    AES_STATE_REG so we never read an unclocked peripheral register. */
-    uint32_t hw_wait_guard = 250000U;
-    while (--hw_wait_guard > 0U) {
-        bool spi_busy = ((REG_READ(PCR_SPI2_CONF_REG) & PCR_SPI2_CLK_EN) != 0U) &&
-                        ((REG_READ(SPI_CMD_REG(2)) & SPI_USR) != 0U);
-        bool sha_busy = ((REG_READ(PCR_SHA_CONF_REG) & PCR_SHA_CLK_EN) != 0U) &&
-                        (REG_READ(SHA_BUSY_REG) != 0U);
-        bool aes_busy = ((REG_READ(PCR_AES_CONF_REG) & PCR_AES_CLK_EN) != 0U) &&
-                        ((REG_READ(AES_STATE_REG) & AES_STATE) == 1U);
-        if (!spi_busy && !sha_busy && !aes_busy) {
-            break;
-        }
-        __asm__ volatile("nop");
-    }
-
-    /* 1. Save current peripheral & modem DMA clock-gate registers in .dram0.safe_ram */
-    s_saved_pcr_gdma_conf   = REG_READ(PCR_GDMA_CONF_REG);
-    s_saved_pcr_spi2_clkm   = REG_READ(PCR_SPI2_CLKM_CONF_REG);
-    s_saved_pcr_i2s_tx_clkm = REG_READ(PCR_I2S_TX_CLKM_CONF_REG);
-    s_saved_modem_clk_fo    = REG_READ(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG);
-    s_saved_modem_clk_conf  = REG_READ(MODEM_SYSCON_CLK_CONF_REG);
-    s_saved_modem_clk_conf1 = REG_READ(MODEM_SYSCON_CLK_CONF1_REG);
-
-    /* 2. Freeze Wi-Fi 6 MAC/BB DMA, BLE MAC/BB DMA, and AHB GDMA clocks */
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG, 0U);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF1_REG,
-              s_saved_modem_clk_conf1 & ~BIST_MODEM_CLK_CONF1_GATE_MASK);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,
-              s_saved_modem_clk_conf & ~BIST_MODEM_CLK_CONF_GATE_MASK);
-
-    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm   & ~PCR_SPI2_CLKM_EN);
-    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm & ~PCR_I2S_TX_CLKM_EN);
-    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf   & ~PCR_GDMA_CLK_EN);
-
-    /* Ensure all in-flight AHB/bus transactions drain before touching SRAM */
-    __asm__ volatile("fence iorw, iorw\n"
-                     "nop\n"
-                     "nop\n"
-                     "nop\n"
-                     "nop\n" ::: "memory");
-
-    /* 3. Execute full-memory HP March-A (_heap_start .. sram_seg_end) */
-    int ret = __real_bist_ram_test_march_a();
-
-    /* 4. Memory barrier + restore all peripheral & modem DMA clocks */
-    __asm__ volatile("fence iorw, iorw" ::: "memory");
-
-    REG_WRITE(PCR_GDMA_CONF_REG,        s_saved_pcr_gdma_conf);
-    REG_WRITE(PCR_I2S_TX_CLKM_CONF_REG, s_saved_pcr_i2s_tx_clkm);
-    REG_WRITE(PCR_SPI2_CLKM_CONF_REG,   s_saved_pcr_spi2_clkm);
-
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_REG,          s_saved_modem_clk_conf);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF1_REG,         s_saved_modem_clk_conf1);
-    REG_WRITE(MODEM_SYSCON_CLK_CONF_FORCE_ON_REG, s_saved_modem_clk_fo);
-
-    return ret;
-}
-#endif /* CONFIG_ESP_BIST_HD_AUDIT_RAM */
 
 const char *app_state_to_str(app_state_t state)
 {
@@ -250,45 +123,89 @@ const char *iiot_cloud_state_to_str(iiot_cloud_state_t cloud_state)
     }
 }
 
+static void button_hold_timer_cb(void *arg)
+{
+    (void)arg;
+    if (s_btn_down && gpio_get_level((gpio_num_t)CONFIG_CO2_BUTTON_GPIO) == 0) {
+        s_btn_long_fired = true;
+        s_btn_long_event = true;
+    }
+}
+
+static void IRAM_ATTR button_gpio_isr_handler(void *arg)
+{
+    (void)arg;
+    int level = gpio_get_level((gpio_num_t)CONFIG_CO2_BUTTON_GPIO);
+    int64_t now_us = esp_timer_get_time();
+
+    if (level == 0) {
+        if (!s_btn_down) {
+            s_btn_down = true;
+            s_btn_long_fired = false;
+            s_btn_press_start_us = now_us;
+            if (s_btn_hold_timer != NULL) {
+                (void)esp_timer_stop(s_btn_hold_timer);
+                (void)esp_timer_start_once(s_btn_hold_timer, (uint64_t)BUTTON_LONG_PRESS_US);
+            }
+        }
+    } else if (s_btn_down) {
+        s_btn_down = false;
+        if (s_btn_hold_timer != NULL) {
+            (void)esp_timer_stop(s_btn_hold_timer);
+        }
+        int64_t held_us = now_us - s_btn_press_start_us;
+        if (!s_btn_long_fired && held_us >= BUTTON_DEBOUNCE_US) {
+            uint32_t held_ms = (uint32_t)(held_us / 1000LL);
+            s_btn_short_event_ms = (held_ms > 0U) ? held_ms : 1U;
+        }
+    }
+}
+
 static void button_init(void)
 {
+    const esp_timer_create_args_t hold_tmr_args = {
+        .callback = &button_hold_timer_cb,
+        .name = "btn_hold_2s5",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&hold_tmr_args, &s_btn_hold_timer));
+
     gpio_config_t btn_conf = {
         .pin_bit_mask = (1ULL << CONFIG_CO2_BUTTON_GPIO),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
+        .intr_type = GPIO_INTR_ANYEDGE,
     };
     ESP_ERROR_CHECK(gpio_config(&btn_conf));
-    ESP_LOGI(TAG, "User button initialized on GPIO%d (short=Ack Alarm, hold 2.5s=Inject Hang Fault)",
+
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(isr_err);
+    }
+    ESP_ERROR_CHECK(gpio_isr_handler_add((gpio_num_t)CONFIG_CO2_BUTTON_GPIO,
+                                         button_gpio_isr_handler,
+                                         NULL));
+
+    ESP_LOGI(TAG, "User button initialized on GPIO%d (ANYEDGE ISR + 2.5s one-shot timer: short=Wake/Ack, hold=Inject Hang)",
              CONFIG_CO2_BUTTON_GPIO);
 }
 
-static void poll_user_button(void)
+/* Lockless main_task consumer of deferred ISR/timer flags (preserves SR-11 shadow FFI) */
+static void dispatch_button_events(void)
 {
-    int level = gpio_get_level((gpio_num_t)CONFIG_CO2_BUTTON_GPIO);
-    int64_t now_us = esp_timer_get_time();
+    if (s_btn_long_event) {
+        s_btn_long_event = false;
+        ui_dashboard_notify_activity();
+        app_controller_inject_hang_fault();
+    }
 
-    if (level == 0) {
-        if (!s_btn_pressed) {
-            s_btn_pressed = true;
-            s_btn_long_handled = false;
-            s_btn_press_start_us = now_us;
-        } else if (!s_btn_long_handled && (now_us - s_btn_press_start_us) >= BUTTON_LONG_PRESS_US) {
-            s_btn_long_handled = true;
-            app_controller_inject_hang_fault();
-        }
-    } else {
-        if (s_btn_pressed) {
-            int64_t held_us = now_us - s_btn_press_start_us;
-            if (!s_btn_long_handled && held_us >= BUTTON_DEBOUNCE_US) {
-                ESP_LOGI(TAG, "Button short press (%" PRId64 " ms) -> Acknowledging alarm latch",
-                         held_us / 1000LL);
-                app_controller_acknowledge_alarm();
-            }
-            s_btn_pressed = false;
-            s_btn_long_handled = false;
-        }
+    uint32_t short_ms = s_btn_short_event_ms;
+    if (short_ms != 0U) {
+        s_btn_short_event_ms = 0U;
+        ui_dashboard_notify_activity();
+        ESP_LOGI(TAG, "Button short press (%" PRIu32 " ms) -> Wake LCD / Acknowledge alarm latch",
+                 short_ms);
+        app_controller_acknowledge_alarm();
     }
 }
 
@@ -468,7 +385,7 @@ void app_controller_inject_hang_fault(void)
         ESP_LOGW(TAG, "====================================================================");
         ESP_LOGW(TAG, " FAULT INJECTION TRIGGERED: Withholding HP alive checkpoints!");
         ESP_LOGW(TAG, " Relay placed in SAFE STATE (GPIO4=LOW). LP Safety Companion will");
-        ESP_LOGW(TAG, " detect checkpoint starvation and trigger an LP WDT reset (~375ms)");
+        ESP_LOGW(TAG, " detect checkpoint starvation and trigger an LP WDT reset (~1.06s)");
         ESP_LOGW(TAG, "====================================================================");
     }
 }
@@ -733,10 +650,10 @@ esp_err_t app_controller_step(app_telemetry_t *telemetry_out)
      * (IEC 60730-1 Table H.1 Component 4.2 & 5.1, Clause H.2.19.4.2 / H.2.18.15, SR-11). */
     bool shadow_ok = verify_safety_shadow();
 
-    poll_user_button();
-
     int err = bist_hd_agent_wait_lp_status(&status, BIST_HD_BIT_RUNTIME, MAILBOX_TIMEOUT_MS);
     int64_t now_us = esp_timer_get_time();
+
+    dispatch_button_events();
 
     if (err != 0) {
         s_tel.lp_link_state = LP_LINK_TIMEOUT;

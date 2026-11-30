@@ -5,7 +5,7 @@
  */
 
 /*
- * Iteration 5: ESP-SensairShuttle LCD Dashboard, RGB LED Indicator & Complete
+ * ESP-SensairShuttle LCD Dashboard & Complete
  * IEC 60730 Class B CO2 Sensor & Fail-Safe Relay Demo
  *
  * Target: ESP-SensairShuttle (ESP32-C5)
@@ -20,21 +20,56 @@
  *    read-only telemetry collection.
  *  - Industrial HMI Dashboard (ui_dashboard): Renders live eCO2 telemetry, relay
  *    status, LP<->HP mailbox communication counters, and granular per-test
- *    LP/HP BIST status on the 1.83" 240x284 ST7789P3 LCD and WS2812 RGB LED.
+ *    LP/HP BIST status on the 1.83" 240x284 ST7789P3 LCD with on-demand alarm audio.
  */
 
 #include <stdio.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#include "esp_clk_tree.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app_controller.h"
+#include "event_log.h"
 #include "iiot_rainmaker.h"
 #include "ui_dashboard.h"
 
 static const char *TAG = "co2_safety";
+
+static void configure_ffi_power_management(void)
+{
+#if CONFIG_PM_ENABLE
+    uint32_t xtal_hz = 48000000U;
+    if (esp_clk_tree_src_get_freq_hz(SOC_MOD_CLK_XTAL,
+                                     ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
+                                     &xtal_hz) != ESP_OK || xtal_hz == 0U) {
+        xtal_hz = 48000000U;
+    }
+
+    /* IEC 60730-1 H.11.12.7 FFI-compliant Dynamic Frequency Scaling:
+     * - Scales between 160 MHz active and 48 MHz XTAL idle (disabling PLL in WFI).
+     * - light_sleep_enable = false keeps locked silicon PMP CSRs live (never
+     *   spilled/restored via DRAM), preserves GPIO4 active output latches, and
+     *   avoids PMU_LP_TRIGGER_HP edge-wakeup races during PMU sleep transitions.
+     * - esp_pm_impl_isr_hook() automatically acquires ESP_PM_CPU_FREQ_MAX (160 MHz)
+     *   before bist_hd_agent audits or GPIO4 15 us dark-pulse critical sections run. */
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .min_freq_mhz = (int)(xtal_hz / 1000000U),
+        .light_sleep_enable = false,
+    };
+    esp_err_t pm_err = esp_pm_configure(&pm_cfg);
+    if (pm_err == ESP_OK) {
+        ESP_LOGI(TAG, "FFI DFS + Tickless WFI active (max=%d MHz, min=%d MHz XTAL, light_sleep=DISABLED)",
+                 pm_cfg.max_freq_mhz, pm_cfg.min_freq_mhz);
+    } else {
+        ESP_LOGW(TAG, "esp_pm_configure warning: %s", esp_err_to_name(pm_err));
+    }
+#endif
+}
 
 static void log_telemetry_summary(const app_telemetry_t *tel)
 {
@@ -96,21 +131,26 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
 
     ESP_LOGI(TAG, "==========================================================");
-    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Iteration 5");
+    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Low Power");
     ESP_LOGI(TAG, "==========================================================");
 
-    /* Phase 1: Initialize NVS Flash, 1.83" LCD, and WS2812 RGB LED before
-     * starting LP Companion supervision so SPI LCD reset (~150 ms) and NVS
-     * initialization do not consume the post-boot checkpoint window ([ISS-009]). */
-    if (iiot_nvs_init() != ESP_OK) {
+    configure_ffi_power_management();
+
+    /* Phase 1: Initialize NVS Flash and 1.83" LCD HMI before starting LP
+     * Companion supervision so SPI LCD reset (~150 ms) and NVS initialization
+     * do not consume the post-boot checkpoint window ([ISS-009]). */
+    bool nvs_ok = (iiot_nvs_init() == ESP_OK);
+    if (!nvs_ok) {
         ESP_LOGW(TAG, "IIoT NVS init warning (continuing in local safety mode)");
     }
+    (void)event_log_init(nvs_ok);
 
     if (ui_dashboard_init() != ESP_OK) {
         ESP_LOGW(TAG, "HMI dashboard init warning (continuing in headless safety mode)");
     }
 
     if (app_controller_init(&tel) != ESP_OK) {
+        event_log_observe(&tel);
         iiot_rainmaker_service(&tel);
         ui_dashboard_update(&tel);
         ESP_LOGE(TAG, "Application Controller init failed (app_fault_mask=0x%04" PRIx32 ", state=%s). Awaiting LP Companion WDT reset...",
@@ -122,6 +162,7 @@ void app_main(void)
      * provisioning ONLY AFTER app_controller_init() has completed the LP
      * Post-Boot BIST handshake, peripheral self-tests, and initial warmup loops. */
     (void)iiot_rainmaker_start_after_app_init();
+    event_log_observe(&tel);
     iiot_rainmaker_service(&tel);
     ui_dashboard_update(&tel);
     log_telemetry_summary(&tel);
@@ -130,6 +171,7 @@ void app_main(void)
 
     while (1) {
         esp_err_t step_err = app_controller_step(&tel);
+        event_log_observe(&tel);
         iiot_rainmaker_service(&tel);
         ui_dashboard_update(&tel);
 
