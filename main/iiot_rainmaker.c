@@ -34,8 +34,14 @@
 #include "app_network.h"
 
 #ifndef CONFIG_CO2_IIOT_REPORT_PERIOD_SEC
-#define CONFIG_CO2_IIOT_REPORT_PERIOD_SEC  30
+#define CONFIG_CO2_IIOT_REPORT_PERIOD_SEC  180
 #endif
+
+/* Event-driven cloud reporting thresholds for 200 mAh battery conservation */
+#define IIOT_ECO2_DELTA_REPORT_PPM          50U
+#define IIOT_ECO2_DELTA_MIN_GAP_US          10000000LL /* 10 s min gap for non-alarm delta updates */
+#define IIOT_TS_ECO2_DELTA_PPM              25U
+#define IIOT_MAX_WIFI_TX_POWER_QDBM         56         /* 56 * 0.25 dBm = 14.0 dBm (< 1C on 200 mAh) */
 
 static const char *TAG = "iiot_rmaker";
 
@@ -90,6 +96,7 @@ typedef struct {
     bool alarm_manual_latch_waiting;
     bool fault_injection_active;
     bool state_changed;
+    bool emit_time_series;
     bool relay_closed;
     uint16_t eco2_ppm;
     uint16_t iaq_index;
@@ -108,6 +115,8 @@ static rmaker_work_snapshot_t s_pending_work = {0};
 static volatile bool s_work_queued = false;
 static app_state_t s_last_reported_state = APP_STATE_INIT;
 static bool s_last_reported_latch = false;
+static uint16_t s_last_reported_eco2 = 400U;
+static uint16_t s_last_ts_eco2 = 0U;
 static int64_t s_last_report_time_us = 0;
 
 static void populate_provisioning_qr_info(const char *node_id)
@@ -244,9 +253,12 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
         }
     } else if (event_base == WIFI_EVENT) {
         if (event_id == WIFI_EVENT_STA_START || event_id == WIFI_EVENT_STA_CONNECTED) {
-            /* Disable Wi-Fi Modem Power Save (WIFI_PS_NONE) so BIST_HD_AUDIT_RAM's
-             * 10 ms WIFIMAC clock gating never causes DTIM beacon wakeup timeouts. */
-            (void)esp_wifi_set_ps(WIFI_PS_NONE);
+            /* Enable Wi-Fi 6 Modem Power Save (WIFI_PS_MIN_MODEM, saving ~65-75 mA)
+             * and cap TX power at 14 dBm (< 1C on 200 mAh cell). Safe alongside
+             * BIST_HD_AUDIT_RAM because s_safe_dma_pool never gates CLK_WIFIMAC_EN
+             * and the ~135 ms LP supervision cadence avoids 102.4 ms DTIM phase-lock. */
+            (void)esp_wifi_set_max_tx_power(IIOT_MAX_WIFI_TX_POWER_QDBM);
+            (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
             if (s_iiot_info.provisioned && s_iiot_info.state != IIOT_STATE_CLOUD_CONNECTED) {
                 s_iiot_info.state = IIOT_STATE_WIFI_CONNECTING;
                 snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
@@ -260,11 +272,11 @@ static void iiot_event_handler(void *arg, esp_event_base_t event_base,
                 snprintf(s_iiot_info.status_msg, sizeof(s_iiot_info.status_msg),
                          "RECONNECTING WIFI...");
             }
-            ESP_LOGW(TAG, "Wi-Fi STA disconnected (rmaker_app_network auto-reconnect active)");
+            ESP_LOGW(TAG, "Wi-Fi STA disconnected (disconnected PM + auto-reconnect active)");
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         s_iiot_info.provisioned = true;
-        (void)esp_wifi_set_ps(WIFI_PS_NONE);
+        (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
         /* Restart SNTP polling immediately when Wi-Fi obtains an IP address.
          * Because PROP_FLAG_TIME_SERIES parameters initialize SNTP at t=4s while
          * Wi-Fi is still scanning, lwIP's SNTP client has already failed DNS once
@@ -407,28 +419,24 @@ static void rmaker_report_work_fn(void *priv_data)
              snap.hp_all_pass ? "OK" : "WAIT",
              (snap.io4_ok && snap.sens_ok) ? "OK" : "FLT");
 
-    /* Update runtime telemetry parameters (do NOT call esp_rmaker_param_update on
-     * PROP_FLAG_PERSIST threshold parameters here, as esp_rmaker_param_update writes
-     * PROP_FLAG_PERSIST parameters to NVS flash on every call!). */
+    /* Update all runtime telemetry parameters locally first (do NOT call
+     * esp_rmaker_param_update on PROP_FLAG_PERSIST threshold parameters here,
+     * as esp_rmaker_param_update writes PROP_FLAG_PERSIST parameters to NVS!). */
     (void)esp_rmaker_param_update(s_param_safety_state, esp_rmaker_str(state_str));
     (void)esp_rmaker_param_update(s_param_hum_rh,       esp_rmaker_float(snap.hum_rh));
     (void)esp_rmaker_param_update(s_param_relay_closed, esp_rmaker_bool(snap.relay_closed));
     (void)esp_rmaker_param_update(s_param_bist_diag,    esp_rmaker_str(bist_buf));
+    (void)esp_rmaker_param_update(s_param_iaq_index,    esp_rmaker_int((int)snap.iaq_index));
+    (void)esp_rmaker_param_update(s_param_temp_c,       esp_rmaker_float(snap.temp_c));
 
-    if (esp_rmaker_time_check()) {
-        /* Update the first two time-series parameters locally, then call
-         * esp_rmaker_param_update_and_report() on each TS parameter once.
-         * Better yet: update eCO2 and IAQ via esp_rmaker_param_update_and_report()
-         * ONLY after updating all non-TS params so the first call flushes all
-         * non-TS params + eCO2 in one batched payload, instead of calling
-         * esp_rmaker_report_updated_params() twice! */
-        (void)esp_rmaker_param_update_and_report(s_param_eco2_ppm,  esp_rmaker_int((int)snap.eco2_ppm));
-        (void)esp_rmaker_param_update_and_report(s_param_iaq_index, esp_rmaker_int((int)snap.iaq_index));
-        (void)esp_rmaker_param_update_and_report(s_param_temp_c,    esp_rmaker_float(snap.temp_c));
+    if (esp_rmaker_time_check() && snap.emit_time_series) {
+        /* Single esp_rmaker_param_update_and_report() publishes the primary eCO2
+         * time-series record AND calls esp_rmaker_report_updated_params() once to
+         * flush all dirty parameters in one batched MQTT JSON payload (reducing
+         * QoS1 mTLS round-trips from 6 packets down to 2 for 200 mAh battery life). */
+        (void)esp_rmaker_param_update_and_report(s_param_eco2_ppm, esp_rmaker_int((int)snap.eco2_ppm));
     } else {
-        (void)esp_rmaker_param_update(s_param_eco2_ppm,  esp_rmaker_int((int)snap.eco2_ppm));
-        (void)esp_rmaker_param_update(s_param_iaq_index, esp_rmaker_int((int)snap.iaq_index));
-        (void)esp_rmaker_param_update(s_param_temp_c,    esp_rmaker_float(snap.temp_c));
+        (void)esp_rmaker_param_update(s_param_eco2_ppm, esp_rmaker_int((int)snap.eco2_ppm));
         (void)esp_rmaker_report_updated_params();
     }
 
@@ -666,8 +674,9 @@ static void rmaker_init_and_net_start_task(void *arg)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "app_network_start failed: %s", esp_err_to_name(err));
     } else {
-        (void)esp_wifi_set_ps(WIFI_PS_NONE);
-        ESP_LOGI(TAG, "Wi-Fi network started (WIFI_PS_NONE); RainMaker MQTT agent active");
+        (void)esp_wifi_set_max_tx_power(IIOT_MAX_WIFI_TX_POWER_QDBM);
+        (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        ESP_LOGI(TAG, "Wi-Fi network started (WIFI_PS_MIN_MODEM, max_tx=14dBm); RainMaker MQTT agent active");
     }
 
     vTaskDelete(NULL);
@@ -711,13 +720,26 @@ void iiot_rainmaker_service(app_telemetry_t *tel)
 
     int64_t now_us = esp_timer_get_time();
 
-    /* 2. Check if an urgent safety state transition or periodic telemetry interval occurred */
+    /* 2. Trigger immediately on safety state/latch transitions (0 ms delay), on
+     *    significant eCO2 delta (>= 50 ppm with 10 s min gap), or on 180 s heartbeat. */
+    uint16_t cur_eco2  = tel->sensor.eco2_ppm;
+    uint16_t eco2_diff = (cur_eco2 > s_last_reported_eco2)
+                         ? (cur_eco2 - s_last_reported_eco2)
+                         : (s_last_reported_eco2 - cur_eco2);
+    uint16_t ts_diff   = (cur_eco2 > s_last_ts_eco2)
+                         ? (cur_eco2 - s_last_ts_eco2)
+                         : (s_last_ts_eco2 - cur_eco2);
+
     bool state_changed = (tel->state != s_last_reported_state) ||
                          (tel->alarm_manual_latch_waiting != s_last_reported_latch);
-    bool periodic_due  = ((now_us - s_last_report_time_us) >=
+    bool delta_due     = tel->sensor.has_valid_sample &&
+                         (eco2_diff >= IIOT_ECO2_DELTA_REPORT_PPM) &&
+                         ((now_us - s_last_report_time_us) >= IIOT_ECO2_DELTA_MIN_GAP_US);
+    bool periodic_due  = tel->sensor.has_valid_sample &&
+                         ((now_us - s_last_report_time_us) >=
                           ((int64_t)CONFIG_CO2_IIOT_REPORT_PERIOD_SEC * 1000000LL));
 
-    if (!state_changed && (!periodic_due || !tel->sensor.has_valid_sample)) {
+    if (!state_changed && !delta_due && !periodic_due) {
         return;
     }
 
@@ -730,13 +752,17 @@ void iiot_rainmaker_service(app_telemetry_t *tel)
         return;
     }
 
+    bool emit_ts = state_changed || periodic_due || (s_last_ts_eco2 == 0U) ||
+                   (ts_diff >= IIOT_TS_ECO2_DELTA_PPM);
+
     xSemaphoreTake(s_iiot_mutex, portMAX_DELAY);
     s_pending_work.state                      = tel->state;
     s_pending_work.alarm_manual_latch_waiting = tel->alarm_manual_latch_waiting;
     s_pending_work.fault_injection_active     = tel->fault_injection_active;
     s_pending_work.state_changed              = (tel->state != s_last_reported_state);
+    s_pending_work.emit_time_series           = emit_ts;
     s_pending_work.relay_closed               = tel->relay.commanded_energized && (tel->relay.actual_pin_level == 1);
-    s_pending_work.eco2_ppm                   = tel->sensor.eco2_ppm;
+    s_pending_work.eco2_ppm                   = cur_eco2;
     s_pending_work.iaq_index                  = tel->sensor.iaq_index;
     s_pending_work.warn_ppm                   = tel->warning_threshold_ppm;
     s_pending_work.alarm_ppm                  = tel->alarm_threshold_ppm;
@@ -753,6 +779,10 @@ void iiot_rainmaker_service(app_telemetry_t *tel)
     if (esp_rmaker_work_queue_add_task(rmaker_report_work_fn, NULL) == ESP_OK) {
         s_last_reported_state = tel->state;
         s_last_reported_latch = tel->alarm_manual_latch_waiting;
+        s_last_reported_eco2  = cur_eco2;
+        if (emit_ts) {
+            s_last_ts_eco2 = cur_eco2;
+        }
         s_last_report_time_us = now_us;
     } else {
         s_work_queued = false;

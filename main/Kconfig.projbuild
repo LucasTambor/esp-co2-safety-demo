@@ -143,14 +143,16 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
     menu "ESP RainMaker IIoT Cloud Configuration"
 
         config CO2_IIOT_REPORT_PERIOD_SEC
-            int "Periodic Cloud Telemetry Reporting Interval (seconds)"
+            int "Steady-State Cloud Heartbeat Reporting Interval (seconds)"
             range 10 3600
-            default 30
+            default 180
             help
-                Interval in seconds between periodic batched ESP RainMaker cloud
-                telemetry updates (eCO2, IAQ, Temperature, Humidity, BIST status).
-                Safety state transitions (WARNING, CO2_ALARM, PERIPH_FAULT) are
-                always reported immediately with mobile push alerts.
+                Steady-state heartbeat interval in seconds between batched ESP
+                RainMaker cloud telemetry updates when ambient air is stable.
+                Safety state transitions (WARNING, CO2_ALARM, PERIPH_FAULT,
+                NORMAL recovery) are always reported immediately (0 ms delay)
+                with mobile push alerts, and >= 50 ppm eCO2 shifts trigger
+                early delta updates.
 
     endmenu
 

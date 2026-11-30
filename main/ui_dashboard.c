@@ -85,6 +85,7 @@ static lv_display_t *s_disp = NULL;
 static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static esp_lcd_panel_io_handle_t s_io_handle = NULL;
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
+static lv_obj_t *s_sleep_blackout = NULL;
 static lcd_pwr_state_t s_lcd_pwr_state = LCD_PWR_ACTIVE;
 static int64_t s_lcd_wake_step_us = 0;
 static bool s_lcd_rail_gated = false;
@@ -751,6 +752,22 @@ static void build_dashboard_widgets(void)
     /* Boot onto the Main Safety Dashboard in the center tile */
     lv_obj_update_layout(s_tileview);
     lv_tileview_set_tile(s_tileview, s_tile_main, LV_ANIM_OFF);
+
+    /* Full-black sleep screen used when CST816S touch is attached on shared I2C0
+     * (keeping LCD_3V3 powered for I2C0 FFI while IPS shutters block backlight
+     * and lvgl_port_stop() halts LVGL + touch I2C0 polling). */
+    s_sleep_blackout = lv_obj_create(scr);
+    lv_obj_set_pos(s_sleep_blackout, 0, 0);
+    lv_obj_set_size(s_sleep_blackout, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_bg_color(s_sleep_blackout, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_sleep_blackout, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_sleep_blackout, 0, 0);
+    lv_obj_set_style_radius(s_sleep_blackout, 0, 0);
+    lv_obj_set_style_pad_all(s_sleep_blackout, 0, 0);
+    lv_obj_set_clickable(s_sleep_blackout, false);
+    lv_obj_set_scrollable(s_sleep_blackout, false);
+    lv_obj_set_hidden(s_sleep_blackout, true);
+    lv_obj_move_foreground(s_sleep_blackout);
 }
 
 void ui_dashboard_notify_activity(void)
@@ -788,38 +805,44 @@ static void lcd_power_service(app_state_t state, int64_t now_us)
             return;
         }
 
-        /* 1. Stop LVGL tick esp_timer (100 Hz) and CST816S touch I2C0 polling (33 Hz)
-         *    FIRST while holding LVGL lock so lvgl_port_touchpad_read() never runs
-         *    against a sleeping/unpowered touch controller (SR-9 / SR-12 FFI). */
-        (void)lvgl_port_stop();
+        if (s_lcd_rail_gate_unsafe) {
+            /* V1.0 FFI Mode (CST816S attached on shared I2C_NUM_0):
+             * Keep Q2 (LCD_3V3) at 3.3V so CST816S never enters parasitic-powered
+             * brownout on SDA/SCL (which corrupts un-CRC'd BME690 gas bytes 10-25s
+             * after rail-off; see [ISS-029]). Flush a pure-black IPS frame first so
+             * the screen looks off without ST7789 SLPIN white-out, then stop LVGL
+             * and CST816S I2C0 polling completely. */
+            if (s_sleep_blackout != NULL) {
+                lv_obj_set_hidden(s_sleep_blackout, false);
+                lv_refr_now(s_disp);
+            }
+            (void)lvgl_port_stop();
+            bsp_display_unlock();
+            s_lcd_rail_gated = false;
+            s_lcd_pwr_state = LCD_PWR_SLEEPING;
+            ESP_LOGI(TAG, "LCD idle sleep: blackout + LVGL & touch I2C0 stopped (Q2 kept ON to protect shared I2C0 FFI)");
+            return;
+        }
 
-        /* 2. Put ST7789P3 into Display-Off + Sleep-In (< 10 uA controller current) */
+        /* Headless / No-CST816S Mode: stop LVGL, send ST7789 DISPOFF+SLPIN, and
+         * cut Q2 (LCD_3V3) completely (~28 mA saved). */
+        (void)lvgl_port_stop();
         (void)esp_lcd_panel_disp_on_off(s_panel_handle, false);
         (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SLPIN, NULL, 0);
         bsp_display_unlock();
 
-        /* 3. FFI-Verified LCD_3V3 Rail Gate (GPIO5 / P-MOSFET Q2):
-         *    Cuts ~25-30 mA hardwired backlight if BME690 on shared I2C_NUM_0 remains
-         *    unaffected. If V1.0 CST816S ESD diodes clamp SDA/SCL when LCD_3V3=0V,
-         *    immediately restore Q2 in <5 ms and latch safe controller sleep. */
         s_lcd_rail_gated = false;
-        if (!s_lcd_rail_gate_unsafe) {
-            (void)bsp_feature_enable(BSP_FEATURE_LCD, false);
-            esp_rom_delay_us(2000U);
-            if (co2_sensor_check_bus_health()) {
-                s_lcd_rail_gated = true;
-                ESP_LOGI(TAG, "LCD idle sleep: Q2 backlight rail OFF, LVGL & touch I2C0 stopped (BME690 I2C0 FFI PASS)");
-            } else {
-                (void)bsp_feature_enable(BSP_FEATURE_LCD, true);
-                esp_rom_delay_us(3000U);
-                s_lcd_rail_gate_unsafe = true;
-                s_lcd_needs_reinit = true;
-                (void)esp_lcd_panel_disp_on_off(s_panel_handle, false);
-                (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SLPIN, NULL, 0);
-                ESP_LOGW(TAG, "LCD idle sleep: V1.0 CST816S clamps shared I2C0 at LCD_3V3=0V -> restored Q2 in <5ms, latched SLPIN+DISPOFF + LVGL/touch stop (BME690 FFI protected)");
-            }
+        (void)gpio_set_level(BSP_LCD_EN, 1);
+        esp_rom_delay_us(2000U);
+        if (co2_sensor_check_bus_health()) {
+            s_lcd_rail_gated = true;
+            ESP_LOGI(TAG, "LCD idle sleep: Q2 backlight rail OFF, LVGL stopped (headless I2C0 FFI PASS)");
         } else {
-            ESP_LOGI(TAG, "LCD idle sleep: SLPIN+DISPOFF active, LVGL & touch I2C0 stopped");
+            (void)gpio_set_level(BSP_LCD_EN, 0);
+            esp_rom_delay_us(3000U);
+            s_lcd_rail_gate_unsafe = true;
+            s_lcd_needs_reinit = true;
+            ESP_LOGW(TAG, "LCD idle sleep: Q2 rail gate affected I2C0 -> restored Q2 in <5ms");
         }
 
         s_lcd_pwr_state = LCD_PWR_SLEEPING;
@@ -833,8 +856,8 @@ static void lcd_power_service(app_state_t state, int64_t now_us)
         s_wake_requested = false;
 
         if (s_lcd_rail_gated) {
-            /* Restore Q2 (LCD_3V3 + AUDIO_3V3) immediately with zero blocking delay */
-            (void)bsp_feature_enable(BSP_FEATURE_LCD, true);
+            /* Restore Q2 (LCD_3V3 + AUDIO_3V3, active-LOW GPIO5 = 0) immediately */
+            (void)gpio_set_level(BSP_LCD_EN, 0);
             s_lcd_rail_gated = false;
             s_lcd_needs_reinit = true;
             s_lcd_wake_step_us = now_us;
@@ -844,9 +867,22 @@ static void lcd_power_service(app_state_t state, int64_t now_us)
             s_lcd_wake_step_us = now_us;
             s_lcd_pwr_state = LCD_PWR_WAKE_RST_WAIT;
         } else {
-            (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SLPOUT, NULL, 0);
-            s_lcd_wake_step_us = now_us;
-            s_lcd_pwr_state = LCD_PWR_WAKE_SLPOUT_WAIT;
+            /* Instant wake from V1.0 FFI blackout sleep (Q2 & ST7789 stayed initialized) */
+            if (!bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
+                s_wake_requested = true;
+                return;
+            }
+            if (s_sleep_blackout != NULL) {
+                lv_obj_set_hidden(s_sleep_blackout, true);
+            }
+            (void)lvgl_port_resume();
+            lv_display_trigger_activity(s_disp);
+            lv_obj_invalidate(lv_screen_active());
+            (void)lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, NULL);
+            s_lcd_pwr_state = LCD_PWR_ACTIVE;
+            s_last_ui_update_us = 0;
+            bsp_display_unlock();
+            ESP_LOGI(TAG, "LCD awake and active");
         }
         return;
     }
@@ -1011,7 +1047,12 @@ esp_err_t ui_dashboard_init(void)
             .handle = s_touch_handle,
         };
         if (lvgl_port_add_touch(&touch_cfg) != NULL) {
-            ESP_LOGI(TAG, "CST816S touch controller registered (swipe right for Event Log, left for RainMaker QR)");
+            /* On V1.0 hardware (HW-IMP-5), CST816S shares I2C_NUM_0 (GPIO2/3) with
+             * BME690 while CST816S VDD is powered by Q2 (LCD_3V3). Cutting Q2 lets
+             * LCD_3V3 bleed slowly into CST816S brownout (~1.5V after 10-25s),
+             * glitching un-CRC'd BME690 I2C reads. Latch Q2 ON when CST816S is present. */
+            s_lcd_rail_gate_unsafe = true;
+            ESP_LOGI(TAG, "CST816S touch registered on shared I2C0 (Q2 kept ON in sleep to protect BME690 FFI)");
         }
     } else {
         ESP_LOGW(TAG, "Touch controller not detected; dashboard running in non-touch mode");

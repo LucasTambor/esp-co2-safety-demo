@@ -140,6 +140,15 @@ flowchart LR
     COM ---|"CLOSED only when GPIO4 = HIGH"| NO
 ```
 
+### 2.4 200 mAh Battery & FFI-Compliant Low-Power Architecture
+
+When operating from a compact **`200 mAh` LiPo cell** (`CN8` `VBAT_IN`), every power-saving mechanism strictly complies with **IEC 60730-1 Clause H.11.12.7 Freedom From Interference (FFI)**:
+
+- **External `GPIO4` Actuator Driver Guidance (`< 1 uA` Gate Load)**: When running on the `200 mAh` battery, `GPIO4` should drive a high-impedance logic-level MOSFET gate or solid-state relay stage (powered from the controlled HVAC/mains rail rather than drawing `50–80 mA` mechanical coil current from `Pin 3: VDD_3V3`).
+- **FFI-Safe Dynamic Frequency Scaling + Tickless `WFI` (`light_sleep_enable = false`)**: Scales the HP RISC-V core between `160 MHz` active and `48 MHz` XTAL idle (`PLL` disabled, FreeRTOS `100 Hz` OS ticks suppressed via `CONFIG_PM_TICKLESS_IDLE_WAITI=y`) without powering down the CPU (`CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n`), keeping locked silicon PMP CSRs, `GPIO4` output latches, and `< 2 us` `PMU_LP_TRIGGER_HP` mailbox wakeups deterministic.
+- **Right-Sized Supervision & Adaptive `BME690` Cadence**: `RUNTIME_INTERVAL_US = 120000` (`~135 ms` loop, `250 ms` `LP_WDT`, `6` checkpoint loops = `~1.06 s` FTTI) cuts HP `BIST_HD_AUDIT_RAM` CPU load by `~5.4x` while staying incommensurate with `102.4 ms` Wi-Fi DTIM beacons; `BME690` samples every `3000 ms` in clean air (`< 650 ppm`) and accelerates to `1000 ms` on gas rise (`>= 650 ppm`).
+- **True LCD Idle Quiescence, `I2S0` Idle Close & `WIFI_PS_MIN_MODEM`**: After `20 s` idle in `NORMAL`, `lcd_power_service()` stops LVGL + `CST816S` `I2C_NUM_0` polling (`lvgl_port_stop()`) and renders a full-black IPS frame while keeping `Q2` (`LCD_3V3`) at `3.3 V` whenever `CST816S` is attached on shared `I2C_NUM_0` (preventing delayed `CST816S` brownout SDA glitches on un-CRC'd `BME690` reads; in headless mode without `CST816S`, `Q2` cuts `LCD_3V3` completely); `I2S0` stays closed until an alarm occurs; Wi-Fi 6 runs in `WIFI_PS_MIN_MODEM` (`~65–75 mA` saved) with a `14 dBm` (`< 1C`) max TX cap, disconnected STA modem sleep, `3 min` BLE provisioning timeout, and batched delta/`180 s` RainMaker reporting.
+
 ---
 
 ## Part 3: Project Creation & Registry Component Integration
@@ -350,8 +359,8 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 ### Step 4.6: ESP RainMaker IIoT Cloud & Safety-Clamped Remote Control (`main/iiot_rainmaker.c`)
 
 `main/iiot_rainmaker.c` integrates `espressif/esp_rainmaker` and `espressif/rmaker_app_network`:
-1. **Provisioning & Assisted Claiming**: Uses BLE provisioning (`POP_TYPE_MAC`) and Assisted Claiming (`CONFIG_ESP_RMAKER_ASSISTED_CLAIM=y`). When unprovisioned, `APP_NETWORK_EVENT_QR_DISPLAY` provides the QR payload displayed on Screen 2.
-2. **Non-Blocking Work Queue Reporting**: `iiot_rainmaker_service()` dispatches batched parameter updates (`esp_rmaker_param_update` + `esp_rmaker_report_updated_params`) and mobile push notifications (`esp_rmaker_raise_alert`) via `esp_rmaker_work_queue_add_task()` so the `10 ms` supervision loop never blocks on MQTT/TLS.
+1. **Provisioning, Assisted Claiming & Radio Power Save**: Uses BLE provisioning (`POP_TYPE_MAC`, `3 min` advertising timeout), Assisted Claiming (`CONFIG_ESP_RMAKER_ASSISTED_CLAIM=y`), `WIFI_PS_MIN_MODEM`, disconnected STA modem sleep (`CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y`), and a `14 dBm` max TX power cap (`< 1C` peak current on `200 mAh` LiPo).
+2. **Event-Driven Batched Work Queue Reporting**: `iiot_rainmaker_service()` dispatches single-batch parameter updates (`esp_rmaker_report_updated_params`) and mobile push notifications (`esp_rmaker_raise_alert`) via `esp_rmaker_work_queue_add_task()` immediately (`0 ms` delay) on safety state transitions, on `>= 50 ppm` eCO2 shifts, or every `180 s` steady-state heartbeat.
 3. **Safety-Clamped Remote Write Policy (`co2_rmaker_write_cb`)**:
    - `Relay Closed (Normal)` is strictly `PROP_FLAG_READ` (cannot be overridden remotely).
    - `Acknowledge Alarm` triggers `app_controller_acknowledge_alarm()`, which only unlatches the relay if `eCO2 <= recovery_threshold_ppm`.
