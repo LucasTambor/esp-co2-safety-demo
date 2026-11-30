@@ -67,7 +67,7 @@
 
 /* Number of initial cold-start heater pulses discarded before seeding the
  * clean-air MOX resistance baseline (prevents the unheated ~2.5 MOhm first
- * pulse from poisoning gas_baseline_ohm; see [ISS-015] in JOURNAL.md). */
+ * pulse from corrupting gas_baseline_ohm). */
 #define BME690_WARMUP_DISCARD_PULSES 3U
 #define BME690_WARMUP_INTERVAL_US    180000LL
 
@@ -81,8 +81,8 @@
 #define PLAUSIBLE_GAS_MIN_OHM        (500.0f)
 #define PLAUSIBLE_GAS_MAX_OHM        (50000000.0f)
 
-/* Downward MOX clean-air baseline drift floor ([PROD-GAP-2] / SR-14,
- * IEC 60730-1 Table H.1 Component 7.2.2 / Clause H.2.18.13):
+/* Downward MOX clean-air baseline drift floor (IEC 60730-1 Table H.1
+ * Component 7.2.2 / Clause H.2.18.13, SR-14):
  * Prevents slow multi-hour CO2 accumulation from being adapted away by
  * clamping downward ambient tracking at >= 78% of the clean-air reference seed
  * (above the 0.72 Warning and 0.60 Alarm conductance ratios) and >= 15 kOhm. */
@@ -251,7 +251,7 @@ static void compute_eco2_and_iaq(float temp_c, float hum_rh, float gas_ohm,
             *baseline_inout = (*baseline_inout * 0.998f) + (gas_ohm * 0.002f);
         }
 
-        /* Enforce hard downward drift floor ([PROD-GAP-2] / SR-14, H.2.18.13) */
+        /* Enforce hard downward drift floor (IEC 60730-1 Clause H.2.18.13, SR-14) */
         float min_allowed_baseline = s_initial_clean_baseline_ohm * BME690_BASELINE_MIN_FRACTION;
         if (min_allowed_baseline < BME690_BASELINE_ABS_MIN_OHM) {
             min_allowed_baseline = BME690_BASELINE_ABS_MIN_OHM;

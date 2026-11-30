@@ -8,10 +8,8 @@
  * LP-core Safety Companion firmware for the Industrial IEC 60730 CO2 Sensor
  * & Fail-Safe Relay Actuator Demo on ESP-SensairShuttle (ESP32-C5).
  *
- * Identical to samples/idf/main/ulp/main.c so that the ESP-BIST library's
- * built-in bist_hd_safe_state() sets s_in_safe_state = true on any LP or HP
- * diagnostic failure, causing bist_hd_companion_loop() to stop feeding the
- * LP Watchdog Timer and trigger a full fail-safe chip reset.
+ * Executes LP self-tests, supervises the HP Host Diagnostic Agent, enforces
+ * checkpoint deadlines, and controls the LP Watchdog Timer safe-state reset.
  */
 
 #include "bist_hd_comp_port.h"

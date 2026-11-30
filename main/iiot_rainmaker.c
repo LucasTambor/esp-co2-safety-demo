@@ -504,16 +504,16 @@ esp_err_t iiot_nvs_init(void)
     populate_provisioning_qr_info(default_node_id);
 
     s_nvs_initialized = true;
-    ESP_LOGI(TAG, "Phase 1 NVS initialized (Node=%s, Default BLE=%s, PoP=%s)",
+    ESP_LOGI(TAG, "IIoT NVS initialized (Node=%s, Default BLE=%s, PoP=%s)",
              s_iiot_info.node_id, s_iiot_info.service_name, s_iiot_info.pop);
     return ESP_OK;
 }
 
 /*
- * Phase 2 Background Task:
- * Runs AFTER app_controller_init() has completed LP Post-Boot BIST, peripheral
+ * Background Network & RainMaker Task:
+ * Runs after app_controller_init() has completed LP Post-Boot BIST, peripheral
  * self-tests, and initial warmup loops, while the main loop is actively
- * servicing checkpoints every ~25 ms.
+ * servicing checkpoints.
  *
  * Performs:
  *  1. app_network_init()
@@ -525,7 +525,7 @@ esp_err_t iiot_nvs_init(void)
 static void rmaker_init_and_net_start_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "Phase 2: Initializing Wi-Fi/BLE network stack and ESP RainMaker agent...");
+    ESP_LOGI(TAG, "Initializing Wi-Fi/BLE network stack and ESP RainMaker agent...");
 
     /* 1. Initialize Wi-Fi / BLE network stack (must be called before esp_rmaker_node_init) */
     app_network_init();

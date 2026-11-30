@@ -1,6 +1,6 @@
 # ESP-BIST Library Improvement Proposals & Upstream Roadmap (`ESP_BIST_IMPROVEMENTS.md`)
 
-- **Target Component**: `espressif/esp-bist` (`>= 2.0.0-rc.1`)
+- **Target Component**: `espressif/esp-bist` (`>= 2.0.0-rc.2`)
 - **Affected Subsystems**: Host Diagnostics (`src/bist/host/`, `src/bist/companion/`, `src/bist/ld/`) & Core STL (`src/bist/core/`, `src/bist/Kconfig`)
 - **Target SoCs**: `ESP32-C5`, `ESP32-C6`, `ESP32-P4`, `ESP32-H2`
 - **Standard Reference**: IEC 60730-1 Annex H, Table H.1 (*Class B Control Functions*) & Freedom From Interference (FFI)

@@ -16,12 +16,12 @@
  *   - VDD_SENSOR Jumper: 3.3V
  *
  * Non-Blocking Forced-Mode State Machine:
- *   Because the LP Safety Companion supervises the HP core every ~10 ms and
- *   requires alive checkpoints within CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS,
- *   this driver never blocks the supervision task for the ~140 ms heater duration.
- *   Instead, co2_sensor_service() triggers a forced measurement, returns
- *   immediately on intermediate supervision ticks while the heater stabilizes,
- *   and reads/validates the sample once the measurement window has elapsed.
+ *   Because the LP Safety Companion supervises the HP core periodically and
+ *   enforces alive checkpoint deadlines, this driver never blocks the
+ *   supervision task for the ~140 ms heater duration. Instead,
+ *   co2_sensor_service() triggers a forced measurement, returns immediately
+ *   on intermediate supervision ticks while the heater stabilizes, and
+ *   reads and validates the sample once the measurement window has elapsed.
  */
 
 #pragma once

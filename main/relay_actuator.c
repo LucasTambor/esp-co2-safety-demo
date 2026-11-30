@@ -162,7 +162,7 @@ void relay_actuator_force_safe_state(void)
 
 /*
  * Runtime 15 us Dark-Pulse Stuck-High Diagnostic
- * (IEC 60730-1 Table H.1 Component 7.1, Clause H.2.16.7 / [PROD-GAP-4] / SR-13):
+ * (IEC 60730-1 Table H.1 Component 7.1, Clause H.2.16.7, SR-13):
  *
  * While GPIO4 is energized (HIGH), briefly pulse GPIO4 LOW for 15 us inside a
  * critical section, verify the physical pad reaches 0 (proving GPIO4 is not
@@ -207,7 +207,7 @@ bool relay_actuator_verify_readback(relay_actuator_status_t *status_out)
 
     int64_t now_us = esp_timer_get_time();
 
-    /* Periodic 15 us dark-pulse check while energized (PROD-GAP-4 / SR-13) */
+    /* Periodic 15 us dark-pulse check while energized (SR-13) */
     if (s_initialized && s_commanded_energized && !s_dark_pulse_fault) {
         int64_t pulse_period_us = (int64_t)CONFIG_CO2_RELAY_DARK_PULSE_PERIOD_SEC * 1000000LL;
         if ((now_us - s_last_dark_pulse_us) >= pulse_period_us) {

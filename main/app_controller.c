@@ -213,9 +213,9 @@ static void lp_uart_init(void)
 {
     lp_core_uart_cfg_t cfg = LP_CORE_UART_DEFAULT_CONFIG();
 
-    /* See [ISS-010] in JOURNAL.md:
-     * Disable LP UART default pin routing (GPIO4/GPIO5 on ESP32-C5) so
-     * rtc_gpio_init() does not hijack GPIO4 (Relay) or GPIO5 (BSP_LCD_EN). */
+    /* Disable LP UART default pin routing (GPIO4/GPIO5 on ESP32-C5) so
+     * rtc_gpio_init() does not reconfigure GPIO4 (Relay) or GPIO5 (BSP_LCD_EN)
+     * to RTC input mode. */
     cfg.uart_pin_cfg.tx_io_num  = GPIO_NUM_NC;
     cfg.uart_pin_cfg.rx_io_num  = GPIO_NUM_NC;
     cfg.uart_pin_cfg.rts_io_num = GPIO_NUM_NC;

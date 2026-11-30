@@ -131,14 +131,14 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
 
     ESP_LOGI(TAG, "==========================================================");
-    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Low Power");
+    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo");
     ESP_LOGI(TAG, "==========================================================");
 
     configure_ffi_power_management();
 
-    /* Phase 1: Initialize NVS Flash and 1.83" LCD HMI before starting LP
+    /* Initialize NVS Flash and 1.83" LCD HMI before starting LP
      * Companion supervision so SPI LCD reset (~150 ms) and NVS initialization
-     * do not consume the post-boot checkpoint window ([ISS-009]). */
+     * do not consume the post-boot checkpoint window. */
     bool nvs_ok = (iiot_nvs_init() == ESP_OK);
     if (!nvs_ok) {
         ESP_LOGW(TAG, "IIoT NVS init warning (continuing in local safety mode)");
@@ -158,8 +158,8 @@ void app_main(void)
         return;
     }
 
-    /* Phase 2: Start Wi-Fi/BLE network stack, ESP RainMaker agent, and BLE
-     * provisioning ONLY AFTER app_controller_init() has completed the LP
+    /* Start Wi-Fi/BLE network stack, ESP RainMaker agent, and BLE
+     * provisioning only after app_controller_init() has completed the LP
      * Post-Boot BIST handshake, peripheral self-tests, and initial warmup loops. */
     (void)iiot_rainmaker_start_after_app_init();
     event_log_observe(&tel);

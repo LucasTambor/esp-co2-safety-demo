@@ -46,7 +46,7 @@ static const char *TAG = "ui_dash";
 /* Dedicated Audible Buzzer Task Configuration (using bsp_audio.c):
  * Streams continuous 44.1 kHz 16-bit mono PCM buffers to the I2S PDM TX DMA
  * driver during the "ON" phase of each alarm beep and disables the PA during
- * the "OFF" phase, completely decoupled from the 10 ms safety control loop. */
+ * the "OFF" phase, completely decoupled from the safety control loop. */
 #define BUZZER_SAMPLE_RATE_HZ   44100U
 #define BUZZER_CHUNK_SAMPLES    1024U   /* ~23.2 ms per DMA write at 44.1 kHz */
 #define BUZZER_HALF_PERIOD      9U      /* 44100 / (2 * 9) = 2450 Hz resonant piezo/speaker frequency */
@@ -806,12 +806,11 @@ static void lcd_power_service(app_state_t state, int64_t now_us)
         }
 
         if (s_lcd_rail_gate_unsafe) {
-            /* V1.0 FFI Mode (CST816S attached on shared I2C_NUM_0):
-             * Keep Q2 (LCD_3V3) at 3.3V so CST816S never enters parasitic-powered
-             * brownout on SDA/SCL (which corrupts un-CRC'd BME690 gas bytes 10-25s
-             * after rail-off; see [ISS-029]). Flush a pure-black IPS frame first so
-             * the screen looks off without ST7789 SLPIN white-out, then stop LVGL
-             * and CST816S I2C0 polling completely. */
+            /* Shared I2C_NUM_0 mode (CST816S attached):
+             * Keep Q2 (LCD_3V3) at 3.3V so CST816S does not enter parasitic-powered
+             * brownout on SDA/SCL (which corrupts un-CRC'd BME690 gas bytes after rail-off).
+             * Flush a pure-black IPS frame first so the screen appears off without
+             * ST7789 SLPIN white-out, then stop LVGL and CST816S I2C polling completely. */
             if (s_sleep_blackout != NULL) {
                 lv_obj_set_hidden(s_sleep_blackout, false);
                 lv_refr_now(s_disp);
@@ -1047,10 +1046,10 @@ esp_err_t ui_dashboard_init(void)
             .handle = s_touch_handle,
         };
         if (lvgl_port_add_touch(&touch_cfg) != NULL) {
-            /* On V1.0 hardware (HW-IMP-5), CST816S shares I2C_NUM_0 (GPIO2/3) with
-             * BME690 while CST816S VDD is powered by Q2 (LCD_3V3). Cutting Q2 lets
-             * LCD_3V3 bleed slowly into CST816S brownout (~1.5V after 10-25s),
-             * glitching un-CRC'd BME690 I2C reads. Latch Q2 ON when CST816S is present. */
+            /* CST816S shares I2C_NUM_0 (GPIO2/3) with BME690 while CST816S VDD
+             * is powered by Q2 (LCD_3V3). Cutting Q2 lets LCD_3V3 bleed slowly
+             * into CST816S brownout (~1.5V), glitching un-CRC'd BME690 I2C reads.
+             * Latch Q2 ON when CST816S is present. */
             s_lcd_rail_gate_unsafe = true;
             ESP_LOGI(TAG, "CST816S touch registered on shared I2C0 (Q2 kept ON in sleep to protect BME690 FFI)");
         }
