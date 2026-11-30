@@ -17,7 +17,13 @@
 #include "bist_hd_comp_port.h"
 #include "bist_hd_companion.h"
 
-#define RUNTIME_INTERVAL_US 10000
+/* 120 ms idle interval (~135 ms total supervision period):
+ * - Cuts HP BIST_HD_AUDIT_RAM active CPU duty by ~5.4x for 200 mAh battery life.
+ * - Incommensurate with 102.4 ms Wi-Fi DTIM beacons so IRQ-masked RAM March
+ *   windows never phase-lock onto consecutive beacons.
+ * - Paired with CONFIG_ESP_BIST_WDT_TIMEOUT_US=250000 (250 ms) and
+ *   CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=6 (~1.06 s total FTTI). */
+#define RUNTIME_INTERVAL_US 120000
 
 int main(void)
 {

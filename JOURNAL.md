@@ -20,6 +20,7 @@
   - [x] **Iteration 5 (`step-5-sensairshuttle-hmi`)**: Add `espressif/esp_sensairshuttle^1.0.0` from registry, 240x284 LVGL LCD dashboard (`main/ui_dashboard.c`, `main/ui_dashboard.h` displaying live LP<->HP mailbox telemetry, per-test LP/HP BIST matrix, eCO2 & Relay state), WS2812 RGB LED indicator (`GPIO27`), and fix `[ISS-012]` LP WDT reset latch in `main/ulp/main.c`.
   - [x] **Iteration 6 (`step-6-rainmaker-iiot`)**: Add `espressif/esp_rainmaker^1.17.0` and `espressif/rmaker_app_network^1.4.5` from registry, 8 MB `partitions.csv`, `main/iiot_rainmaker.c`/`.h` with BLE Assisted Claiming + Wi-Fi 6 provisioning, mobile push alerts (`esp_rmaker_raise_alert`), safety-clamped remote control (`app_controller_set_thresholds`), and a 2-screen swipeable LVGL `lv_tileview` UI (`Screen 1`: Main Safety Dashboard; `Screen 2` on left swipe: scannable `lv_qrcode` + Provisioning/Cloud status). Built cleanly with zero warnings (`esp_co2_safety_demo.bin` size `0x262700`).
   - [x] **Low-Power Milestone 1 (`lp-m1-hmi-cleanup`)**: Remove absent WS2812 RGB LED driver (`led_indicator`, `10 MHz` RMT + `100 Hz` gamma timer) and refactor `I2S0` PDM speaker codec (`s_spk_codec` in `main/ui_dashboard.c`) to open-on-alarm / close-on-clear with scratch TX buffer protection, releasing `ESP_PM_APB_FREQ_MAX` and stopping `2.82 MHz` circular GDMA while silent (`esp_co2_safety_demo.bin` size `0x25b850`).
+  - [x] **Low-Power Milestone 2 (`lp-m2-core-sensor-pm`)**: Enable FFI-safe HP Dynamic Frequency Scaling (`160 MHz` active / `48 MHz` XTAL idle, `light_sleep_enable=false`, `CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n`, `CONFIG_PM_TICKLESS_IDLE_WAITI=y`), align `CONFIG_ULP_COPROC_RESERVE_MEM=16128` (`0x3F00`) for `.rtc.text` + PMP TOR lockdown, right-size LP/HP supervision cadence (`RUNTIME_INTERVAL_US=120000` -> `~135 ms`, `LP_WDT=250 ms`, `ckpt_loops=6` -> `~1.06 s` FTTI) with `GPIO28` `ANYEDGE` ISR capture, and add adaptive `3000 ms / 1000 ms` `BME690` sampling (`esp_co2_safety_demo.bin` size `0x262630`).
 
 ---
 
@@ -318,6 +319,20 @@
 - **Fix / Rule**:
   - Removed all `led_indicator` / WS2812 code from `main/ui_dashboard.c`, saving `~28 KB` of Flash (`0x262700` -> `0x25b850`) and eliminating `100 Hz` timer wakeups.
   - Switched `buzzer_audio_task()` to open `s_spk_codec` only during `CO2_ALARM` / `PERIPH_FAULT` and close it cleanly (after flushing silence and verifying `GPIO1` `PA_CTL == 0` per `SR-13`) before parking on `ulTaskNotifyTake()`.
+
+### [ISS-026] 200 mAh Battery Low-Power Milestone 2: FFI DFS/Tickless `WFI`, `lp_ram_seg` `0x80` PMP Alignment (`16128`), `~135 ms` BIST Cadence & Adaptive `BME690`
+- **Iteration**: Low-Power Milestone 2 (`M2`)
+- **Symptom / Linker & FFI Constraints**:
+  1. Enabling `CONFIG_PM_ENABLE=y` caused `esp_co2_safety_demo.elf section '.rtc.text' will not fit in region 'lp_ram_seg' (overflowed by 72 bytes)` when `CONFIG_ULP_COPROC_RESERVE_MEM=16240` (`0x3F70`).
+  2. Automatic PMU light sleep (`light_sleep_enable = true`) risks losing edge-triggered `PMU_LP_TRIGGER_HP` mailbox pulses during sleep transitions, switching `GPIO4` (relay) onto sleep mux, and saving/restoring locked PMP CSRs through DRAM.
+  3. Increasing LP supervision interval from `10 ms` to `120 ms` (`~135 ms` loop) could miss quick `< 120 ms` button taps if `GPIO28` were only polled once per `LP_STATUS`.
+- **Root Cause**:
+  1. `CONFIG_PM_ENABLE=y` links `sleep_modes.c`'s `.rtc.text` (`0x50` bytes, rounded up to `0x80` = `128 B` for ESP32-C5 PMP granularity) + `12 B` `.rtc.data` into HP `lp_ram_seg` above `CONFIG_ULP_COPROC_RESERVE_MEM`. With `16240` (`0x3F70`), `16 B` were wasted aligning up to `0x3F80`, leaving only `104 B` before `0x3FE8`.
+  2. In `esp_pm/Kconfig`, `CONFIG_PM_TICKLESS_IDLE_WAITI` defaults to `n`; without it, `FREERTOS_USE_TICKLESS_IDLE=y` does not suppress OS ticks when `light_sleep_enable = false`.
+- **Fix / Rule**:
+  1. Set `CONFIG_ULP_COPROC_RESERVE_MEM=16128` (`0x3F00`, exact `128-byte` PMP boundary) and `CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n` in `sdkconfig.defaults`. `ulp__lp_mbox_base` lands cleanly at `0x50003E00` (locked below by TOR PMP entries 11–12 with `592 B` LP stack), while `[0x50003F00, 0x50003F90)` accommodates HP `.rtc.text`/`.rtc.data` with zero alignment waste.
+  2. Enabled `CONFIG_PM_ENABLE=y`, `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`, `CONFIG_PM_TICKLESS_IDLE_WAITI=y`, and `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y`, calling `esp_pm_configure()` (`160 MHz` max / `48 MHz` XTAL min, `light_sleep_enable = false`). `esp_pm_impl_isr_hook()` automatically locks `160 MHz` on interrupt exit before `bist_hd_agent` audits run.
+  3. Set `RUNTIME_INTERVAL_US=120000` (`~135 ms` loop, incommensurate with `102.4 ms` Wi-Fi DTIM; `-81%` HP RAM March duty), `CONFIG_ESP_BIST_WDT_TIMEOUT_US=250000`, `CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=6` (`~1.06 s` FTTI), `INITIAL_WARMUP_LOOPS=4`, `GPIO_INTR_ANYEDGE` ISR short-press capture on `GPIO28`, and adaptive `3000 ms` (`< 650 ppm`) / `1000 ms` (`>= 650 ppm`) `BME690` forced-mode sampling with `OS_2X/2X/1X`.
 
 ---
 

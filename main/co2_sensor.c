@@ -33,9 +33,16 @@
 #ifndef CONFIG_CO2_SAMPLE_PERIOD_MS
 #define CONFIG_CO2_SAMPLE_PERIOD_MS 1000
 #endif
+#ifndef CONFIG_CO2_LP_SAMPLE_PERIOD_MS
+#define CONFIG_CO2_LP_SAMPLE_PERIOD_MS 3000
+#endif
 #ifndef CONFIG_CO2_STUCK_SAMPLE_LIMIT
 #define CONFIG_CO2_STUCK_SAMPLE_LIMIT 15
 #endif
+
+/* eCO2 threshold (ppm) above which sampling accelerates from 3000 ms LP mode
+ * back to 1000 ms fast tracking for rapid WARNING / CO2_ALARM response. */
+#define CO2_FAST_SAMPLE_ECO2_THRESHOLD_PPM 650U
 
 #define SHUTTLE_I2C_FREQ_HZ          100000U
 /* At CONFIG_FREERTOS_HZ=100 (10 ms/tick), pdMS_TO_TICKS(15) is only 1 tick
@@ -100,6 +107,7 @@ static float s_prev_gas_ohm = 0.0f;
 static float s_ref_hum_rh = 50.0f;
 static float s_initial_clean_baseline_ohm = 0.0f;
 static uint8_t s_consec_read_errs = 0U;
+static bool s_fast_cadence_active = false;
 
 static esp_err_t configure_shuttle_interface_pins(void)
 {
@@ -421,10 +429,11 @@ esp_err_t co2_sensor_init(void)
         return ESP_FAIL;
     }
 
-    /* Configure oversampling and IIR filter */
-    s_conf.os_hum  = BME69X_OS_2X;
-    s_conf.os_temp = BME69X_OS_8X;
-    s_conf.os_pres = BME69X_OS_4X;
+    /* Configure low-power oversampling (OS_2X/OS_2X/OS_1X cuts active TPH ADC
+     * conversion window by ~25 ms per sample without affecting 320 C MOX stability) */
+    s_conf.os_hum  = BME69X_OS_1X;
+    s_conf.os_temp = BME69X_OS_2X;
+    s_conf.os_pres = BME69X_OS_2X;
     s_conf.filter  = BME69X_FILTER_SIZE_3;
     s_conf.odr     = BME69X_ODR_NONE;
 
@@ -456,9 +465,11 @@ esp_err_t co2_sensor_init(void)
     s_state.eco2_ppm    = 400;
     s_state.iaq_index   = 25;
     s_warmup_discard_remaining = BME690_WARMUP_DISCARD_PULSES;
+    s_fast_cadence_active = false;
 
-    ESP_LOGI(TAG, "ShuttleBoard-BME690 initialized at I2C 0x%02x (chip_id=0x%02x, meas_window=%" PRIu32 " ms)",
-             s_state.i2c_addr, s_state.chip_id, s_meas_wait_us / 1000U);
+    ESP_LOGI(TAG, "ShuttleBoard-BME690 initialized at I2C 0x%02x (chip_id=0x%02x, meas_window=%" PRIu32 " ms, cadence=LP:%dms/FAST:%dms)",
+             s_state.i2c_addr, s_state.chip_id, s_meas_wait_us / 1000U,
+             CONFIG_CO2_LP_SAMPLE_PERIOD_MS, CONFIG_CO2_SAMPLE_PERIOD_MS);
 
     /* Kick off the first forced-mode measurement immediately */
     return trigger_forced_measurement(esp_timer_get_time());
@@ -480,12 +491,26 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
     int64_t now_us = esp_timer_get_time();
 
     if (s_phase == MEAS_PHASE_IDLE) {
-        /* Use a fast 180 ms cadence during initial heater warm-up so the first
-         * 3 cold-start pulses are discarded within ~550 ms, then switch to
-         * CONFIG_CO2_SAMPLE_PERIOD_MS (1000 ms). */
-        int64_t period_us = (s_warmup_discard_remaining > 0)
-                            ? BME690_WARMUP_INTERVAL_US
-                            : ((int64_t)CONFIG_CO2_SAMPLE_PERIOD_MS * 1000LL);
+        /* Adaptive forced-mode cadence:
+         * - 180 ms during initial 3-pulse hotplate warm-up
+         * - 3000 ms (CONFIG_CO2_LP_SAMPLE_PERIOD_MS) in clean air (< 650 ppm)
+         * - 1000 ms (CONFIG_CO2_SAMPLE_PERIOD_MS) when eCO2 >= 650 ppm or retrying */
+        int64_t period_us;
+        if (s_warmup_discard_remaining > 0) {
+            period_us = BME690_WARMUP_INTERVAL_US;
+        } else {
+            bool want_fast = (!s_state.plausible) ||
+                             (s_consec_read_errs > 0U) ||
+                             (s_state.eco2_ppm >= CO2_FAST_SAMPLE_ECO2_THRESHOLD_PPM);
+            if (want_fast != s_fast_cadence_active) {
+                s_fast_cadence_active = want_fast;
+                ESP_LOGI(TAG, "BME690 sampling cadence -> %s (%d ms, eCO2=%" PRIu16 " ppm)",
+                         want_fast ? "FAST" : "LP_CLEAN_AIR",
+                         want_fast ? CONFIG_CO2_SAMPLE_PERIOD_MS : CONFIG_CO2_LP_SAMPLE_PERIOD_MS,
+                         s_state.eco2_ppm);
+            }
+            period_us = (int64_t)(want_fast ? CONFIG_CO2_SAMPLE_PERIOD_MS : CONFIG_CO2_LP_SAMPLE_PERIOD_MS) * 1000LL;
+        }
         if ((now_us - s_last_trigger_us) >= period_us) {
             if (trigger_forced_measurement(now_us) != ESP_OK) {
                 if (out != NULL) {

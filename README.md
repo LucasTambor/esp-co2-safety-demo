@@ -39,17 +39,17 @@ flowchart TB
         subgraph LPCore["LP-Core RISC-V (Safety Companion / Supervisor)"]
             LPBIST["Post-Boot & Runtime LP BIST<br/>CPU, CSR, March X/A, Abraham, Flash CRC, Stack"]
             LPCOMP["Host Diagnostics Companion<br/>Q&A Generator, Checkpoint Monitor, Audit Scheduler"]
-            LPWDT["LP Watchdog Timer (50 ms)<br/>Hardware Fail-Safe SoC Reset"]
+            LPWDT["LP Watchdog Timer (250 ms)<br/>Hardware Fail-Safe SoC Reset"]
             LPBIST --> LPCOMP
             LPCOMP -->|"Feeds only when LP + HP healthy"| LPWDT
         end
 
-        subgraph HPCore["HP-Core RISC-V @ 240 MHz (QM Host OS - ESP-IDF)"]
+        subgraph HPCore["HP-Core RISC-V @ 160/48 MHz DFS + Tickless WFI (ESP-IDF)"]
             HDA["Host Diagnostic Agent (HDA)<br/>Q&A Responder + HP CPU/CSR/RAM Audits"]
             CTRL["Supervised Application Controller (app_controller)<br/>eCO2 Hysteresis + Peripheral Checks + Telemetry"]
             RELAY["Fail-Safe Relay Driver (GPIO4)<br/>GPIO_MODE_INPUT_OUTPUT + Pad Readback"]
-            BME["ShuttleBoard-BME690 Driver (I2C 0x76)<br/>Non-Blocking 320C Heater + Plausibility"]
-            BTN["User / Fault-Injection Button (GPIO28)<br/>Short=Ack Alarm | Hold 2.5s=Inject Hang"]
+            BME["ShuttleBoard-BME690 Driver (I2C 0x76)<br/>Adaptive 3s/1s 320C Heater + Plausibility"]
+            BTN["User / Fault-Injection Button (GPIO28)<br/>ANYEDGE ISR: Short=Ack | Hold 2.5s=Inject Hang"]
             HMI["Industrial HMI (ui_dashboard)<br/>240x284 ST7789 LCD + On-Demand I2S0 Buzzer"]
             CTRL -->|"bist_hd_checkpoint_reached()"| HDA
             HDA -->|"Read-Only Telemetry (LP_STATUS & Audits)"| CTRL
@@ -218,10 +218,17 @@ CONFIG_LV_FONT_MONTSERRAT_12=y
 CONFIG_LV_FONT_MONTSERRAT_14=y
 CONFIG_LV_FONT_MONTSERRAT_28=y
 
-# Enable ULP LP-Core Safety Companion
+# Enable ULP LP-Core Safety Companion (128-byte PMP-aligned)
 CONFIG_ULP_COPROC_ENABLED=y
 CONFIG_ULP_COPROC_TYPE_LP_CORE=y
-CONFIG_ULP_COPROC_RESERVE_MEM=16240
+CONFIG_ULP_COPROC_RESERVE_MEM=16128
+
+# FFI-Compliant HP DFS (160 MHz <-> 48 MHz XTAL) + Tickless WFI (light_sleep=false)
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+CONFIG_PM_ENABLE=y
+CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=n
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_PM_TICKLESS_IDLE_WAITI=y
 
 # ESP-BIST Core Diagnostics (LP Companion)
 CONFIG_ESP_BIST=y
@@ -231,19 +238,20 @@ CONFIG_ESP_BIST_STACK_TEST=y
 CONFIG_ESP_BIST_MEMORY_RAM_TEST=y
 CONFIG_ESP_BIST_RAM_PARTITION_SIZE=64
 CONFIG_ESP_BIST_MEMORY_FLASH_TEST=y
-CONFIG_ESP_BIST_WDT_TIMEOUT_US=50000
+CONFIG_ESP_BIST_WDT_TIMEOUT_US=250000
 
 # ESP-BIST Host Diagnostics (LP Companion <-> HP Host Agent Supervision)
 CONFIG_ESP_BIST_HOST_DIAGNOSTICS=y
 CONFIG_ESP_BIST_HD_AUDIT_QA=y
 CONFIG_ESP_BIST_HD_AUDIT_CHECKPOINT=y
-CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=15
+CONFIG_ESP_BIST_HD_CHECKPOINT_PERIOD_LOOPS=6
 CONFIG_ESP_BIST_HD_AUDIT_IRQ_LATENCY=y
-CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=5000
+CONFIG_ESP_BIST_HD_IRQ_LATENCY_BUDGET_US=25000
 CONFIG_ESP_BIST_HD_AUDIT=y
 CONFIG_ESP_BIST_HD_AUDIT_CPU=y
 CONFIG_ESP_BIST_HD_AUDIT_CSR=y
 CONFIG_ESP_BIST_HD_AUDIT_RAM=y
+CONFIG_ESP_BIST_HD_LOCK_LP_MEM_PMP=y
 ```
 
 ### 3.5 Registering Sources & ULP Sub-Project in `main/CMakeLists.txt`
@@ -272,7 +280,7 @@ ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"
 
 ### Step 4.1: LP Safety Companion (`main/ulp/main.c`)
 
-The LP-core firmware runs `bist_hd_companion_init()` and `bist_hd_companion_loop()` every `10 ms`:
+The LP-core firmware runs `bist_hd_companion_init()` and `bist_hd_companion_loop()` with `RUNTIME_INTERVAL_US = 120000` (`~135 ms` supervision period, cutting HP `BIST_HD_AUDIT_RAM` active CPU load by `~5.4x` for `200 mAh` battery operation and avoiding `102.4 ms` Wi-Fi DTIM beacon phase-locking):
 
 ```c
 int main(void)
@@ -304,7 +312,7 @@ Under **IEC 60730-1 Annex H (Clause H.2.16.7)**, `GPIO4` (`CONFIG_CO2_RELAY_GPIO
 
 ### Step 4.3: Plausibility-Checked Environmental Sensing with ShuttleBoard-BME690 (`main/co2_sensor.c`)
 
-`main/co2_sensor.c` implements a **non-blocking two-phase forced-mode state machine** (`MEAS_PHASE_IDLE` -> `MEAS_PHASE_HEATING` at `320 C` for `100 ms`) so measurement heating (`~142 ms`) never blocks the `10 ms` supervision loop. Every sample is checked against `CO2_SENSOR_FAULT_I2C_COMM`, `CO2_SENSOR_FAULT_CHIP_ID` (`0x61`), `CO2_SENSOR_FAULT_GAS_VALID`, `CO2_SENSOR_FAULT_HEAT_STAB`, `CO2_SENSOR_FAULT_RANGE`, and `CO2_SENSOR_FAULT_STUCK`.
+`main/co2_sensor.c` implements a **non-blocking two-phase forced-mode state machine** (`MEAS_PHASE_IDLE` -> `MEAS_PHASE_HEATING` at `320 C` for `100 ms` with `OS_2X/2X/1X` oversampling) and **adaptive battery-saving cadence** (`3000 ms` in clean air `< 650 ppm`, automatically accelerating to `1000 ms` when `eCO2 >= 650 ppm`) so measurement heating never blocks the supervision loop while cutting `320 C` hotplate energy by `~3x`. Every sample is checked against `CO2_SENSOR_FAULT_I2C_COMM`, `CO2_SENSOR_FAULT_CHIP_ID` (`0x61`), `CO2_SENSOR_FAULT_GAS_VALID`, `CO2_SENSOR_FAULT_HEAT_STAB`, `CO2_SENSOR_FAULT_RANGE`, and `CO2_SENSOR_FAULT_STUCK`.
 
 ---
 
@@ -400,8 +408,8 @@ I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1
 
 1. While running in `NORMAL - SAFE` (or `CO2 ALARM`), **press and hold the `Boot` button (`GPIO28`) for `2.5 seconds`**.
 2. **Expected Result**:
-   - The LCD banner switches to `FAULT: HANG INJ`, `MBX:CKPT_WITHHELD` appears in the mailbox bar, `RELAY: OPEN (0)` turns red (`GPIO4 = LOW`), and `CKPT` stops incrementing while `RX` continues to count up for 15 loops.
-   - After 15 companion loops (`~375 ms`), the LP Safety Companion detects `ckpt miss`, enters `bist_hd_safe_state()`, stops feeding the `50 ms` LP WDT, and **resets the entire ESP32-C5 SoC** (`rst:0x10 (LP_WDT_SYS)`), rebooting cleanly back into Post-Boot BIST verification!
+   - The LCD banner switches to `FAULT: HANG INJ`, `MBX:CKPT_WITHHELD` appears in the mailbox bar, `RELAY: OPEN (0)` turns red (`GPIO4 = LOW`), and `CKPT` stops incrementing while `RX` continues to count up for 6 loops.
+   - After 6 companion loops (`~810 ms`) + `250 ms` LP WDT (`~1.06 s` FTTI), the LP Safety Companion detects `ckpt miss`, enters `bist_hd_safe_state()`, stops feeding the LP WDT, and **resets the entire ESP32-C5 SoC** (`rst:0x10 (LP_WDT_SYS)`), rebooting cleanly back into Post-Boot BIST verification!
 
 ---
 

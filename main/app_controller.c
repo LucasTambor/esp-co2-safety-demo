@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "bist_hd_agent.h"
 #include "bist_hd_protocol.h"
+#include "ui_dashboard.h"
 
 #ifndef CONFIG_CO2_WARNING_THRESHOLD_PPM
 #define CONFIG_CO2_WARNING_THRESHOLD_PPM 800
@@ -33,7 +34,7 @@
 #endif
 
 #define MAILBOX_TIMEOUT_MS          10000
-#define INITIAL_WARMUP_LOOPS        10
+#define INITIAL_WARMUP_LOOPS        4
 #define BUTTON_DEBOUNCE_US          30000LL    /* 30 ms debounce */
 #define BUTTON_LONG_PRESS_US        2500000LL  /* 2.5 s hold -> Fault Injection */
 
@@ -46,10 +47,13 @@ static app_telemetry_t s_tel = {0};
 static app_safety_shadow_t s_shadow = {0};
 static int64_t s_last_lp_rx_time_us = 0;
 
-/* Button polling state (Active-LOW on GPIO28) */
-static bool s_btn_pressed = false;
-static bool s_btn_long_handled = false;
+/* Pure event-driven GPIO28 state (ANYEDGE ISR + one-shot 2.5s timer + lockless flags) */
+static esp_timer_handle_t s_btn_hold_timer = NULL;
 static int64_t s_btn_press_start_us = 0;
+static volatile bool s_btn_down = false;
+static volatile bool s_btn_long_fired = false;
+static volatile bool s_btn_long_event = false;
+static volatile uint32_t s_btn_short_event_ms = 0U;
 static bool s_ack_requested = false;
 
 /*
@@ -119,45 +123,89 @@ const char *iiot_cloud_state_to_str(iiot_cloud_state_t cloud_state)
     }
 }
 
+static void button_hold_timer_cb(void *arg)
+{
+    (void)arg;
+    if (s_btn_down && gpio_get_level((gpio_num_t)CONFIG_CO2_BUTTON_GPIO) == 0) {
+        s_btn_long_fired = true;
+        s_btn_long_event = true;
+    }
+}
+
+static void IRAM_ATTR button_gpio_isr_handler(void *arg)
+{
+    (void)arg;
+    int level = gpio_get_level((gpio_num_t)CONFIG_CO2_BUTTON_GPIO);
+    int64_t now_us = esp_timer_get_time();
+
+    if (level == 0) {
+        if (!s_btn_down) {
+            s_btn_down = true;
+            s_btn_long_fired = false;
+            s_btn_press_start_us = now_us;
+            if (s_btn_hold_timer != NULL) {
+                (void)esp_timer_stop(s_btn_hold_timer);
+                (void)esp_timer_start_once(s_btn_hold_timer, (uint64_t)BUTTON_LONG_PRESS_US);
+            }
+        }
+    } else if (s_btn_down) {
+        s_btn_down = false;
+        if (s_btn_hold_timer != NULL) {
+            (void)esp_timer_stop(s_btn_hold_timer);
+        }
+        int64_t held_us = now_us - s_btn_press_start_us;
+        if (!s_btn_long_fired && held_us >= BUTTON_DEBOUNCE_US) {
+            uint32_t held_ms = (uint32_t)(held_us / 1000LL);
+            s_btn_short_event_ms = (held_ms > 0U) ? held_ms : 1U;
+        }
+    }
+}
+
 static void button_init(void)
 {
+    const esp_timer_create_args_t hold_tmr_args = {
+        .callback = &button_hold_timer_cb,
+        .name = "btn_hold_2s5",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&hold_tmr_args, &s_btn_hold_timer));
+
     gpio_config_t btn_conf = {
         .pin_bit_mask = (1ULL << CONFIG_CO2_BUTTON_GPIO),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
+        .intr_type = GPIO_INTR_ANYEDGE,
     };
     ESP_ERROR_CHECK(gpio_config(&btn_conf));
-    ESP_LOGI(TAG, "User button initialized on GPIO%d (short=Ack Alarm, hold 2.5s=Inject Hang Fault)",
+
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(isr_err);
+    }
+    ESP_ERROR_CHECK(gpio_isr_handler_add((gpio_num_t)CONFIG_CO2_BUTTON_GPIO,
+                                         button_gpio_isr_handler,
+                                         NULL));
+
+    ESP_LOGI(TAG, "User button initialized on GPIO%d (ANYEDGE ISR + 2.5s one-shot timer: short=Wake/Ack, hold=Inject Hang)",
              CONFIG_CO2_BUTTON_GPIO);
 }
 
-static void poll_user_button(void)
+/* Lockless main_task consumer of deferred ISR/timer flags (preserves SR-11 shadow FFI) */
+static void dispatch_button_events(void)
 {
-    int level = gpio_get_level((gpio_num_t)CONFIG_CO2_BUTTON_GPIO);
-    int64_t now_us = esp_timer_get_time();
+    if (s_btn_long_event) {
+        s_btn_long_event = false;
+        ui_dashboard_notify_activity();
+        app_controller_inject_hang_fault();
+    }
 
-    if (level == 0) {
-        if (!s_btn_pressed) {
-            s_btn_pressed = true;
-            s_btn_long_handled = false;
-            s_btn_press_start_us = now_us;
-        } else if (!s_btn_long_handled && (now_us - s_btn_press_start_us) >= BUTTON_LONG_PRESS_US) {
-            s_btn_long_handled = true;
-            app_controller_inject_hang_fault();
-        }
-    } else {
-        if (s_btn_pressed) {
-            int64_t held_us = now_us - s_btn_press_start_us;
-            if (!s_btn_long_handled && held_us >= BUTTON_DEBOUNCE_US) {
-                ESP_LOGI(TAG, "Button short press (%" PRId64 " ms) -> Acknowledging alarm latch",
-                         held_us / 1000LL);
-                app_controller_acknowledge_alarm();
-            }
-            s_btn_pressed = false;
-            s_btn_long_handled = false;
-        }
+    uint32_t short_ms = s_btn_short_event_ms;
+    if (short_ms != 0U) {
+        s_btn_short_event_ms = 0U;
+        ui_dashboard_notify_activity();
+        ESP_LOGI(TAG, "Button short press (%" PRIu32 " ms) -> Wake LCD / Acknowledge alarm latch",
+                 short_ms);
+        app_controller_acknowledge_alarm();
     }
 }
 
@@ -337,7 +385,7 @@ void app_controller_inject_hang_fault(void)
         ESP_LOGW(TAG, "====================================================================");
         ESP_LOGW(TAG, " FAULT INJECTION TRIGGERED: Withholding HP alive checkpoints!");
         ESP_LOGW(TAG, " Relay placed in SAFE STATE (GPIO4=LOW). LP Safety Companion will");
-        ESP_LOGW(TAG, " detect checkpoint starvation and trigger an LP WDT reset (~375ms)");
+        ESP_LOGW(TAG, " detect checkpoint starvation and trigger an LP WDT reset (~1.06s)");
         ESP_LOGW(TAG, "====================================================================");
     }
 }
@@ -602,10 +650,10 @@ esp_err_t app_controller_step(app_telemetry_t *telemetry_out)
      * (IEC 60730-1 Table H.1 Component 4.2 & 5.1, Clause H.2.19.4.2 / H.2.18.15, SR-11). */
     bool shadow_ok = verify_safety_shadow();
 
-    poll_user_button();
-
     int err = bist_hd_agent_wait_lp_status(&status, BIST_HD_BIT_RUNTIME, MAILBOX_TIMEOUT_MS);
     int64_t now_us = esp_timer_get_time();
+
+    dispatch_button_events();
 
     if (err != 0) {
         s_tel.lp_link_state = LP_LINK_TIMEOUT;

@@ -56,12 +56,23 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
             address 0x76 (BME69X_I2C_ADDR_LOW).
 
     config CO2_SAMPLE_PERIOD_MS
-        int "Environmental Sensor Sampling Period (ms)"
+        int "Fast / Elevated-CO2 Sensor Sampling Period (ms)"
         range 200 10000
         default 1000
         help
-            Minimum interval in milliseconds between forced-mode BME690
-            environmental and gas resistance measurements.
+            Interval in milliseconds between forced-mode BME690 environmental
+            and gas resistance measurements when eCO2 >= 650 ppm or a transient
+            bus retry is active.
+
+    config CO2_LP_SAMPLE_PERIOD_MS
+        int "Low-Power Clean-Air Sensor Sampling Period (ms)"
+        range 1000 10000
+        default 3000
+        help
+            Interval in milliseconds between forced-mode BME690 measurements
+            while ambient air is clean (eCO2 < 650 ppm). Reduces 320 C MOX
+            hotplate average current by ~3x on 200 mAh battery power while
+            automatically accelerating to CONFIG_CO2_SAMPLE_PERIOD_MS on gas rise.
 
     config CO2_STUCK_SAMPLE_LIMIT
         int "Consecutive Identical Raw Samples Before Stuck-Sensor Fault"

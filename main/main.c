@@ -26,8 +26,10 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#include "esp_clk_tree.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app_controller.h"
@@ -36,6 +38,38 @@
 #include "ui_dashboard.h"
 
 static const char *TAG = "co2_safety";
+
+static void configure_ffi_power_management(void)
+{
+#if CONFIG_PM_ENABLE
+    uint32_t xtal_hz = 48000000U;
+    if (esp_clk_tree_src_get_freq_hz(SOC_MOD_CLK_XTAL,
+                                     ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
+                                     &xtal_hz) != ESP_OK || xtal_hz == 0U) {
+        xtal_hz = 48000000U;
+    }
+
+    /* IEC 60730-1 H.11.12.7 FFI-compliant Dynamic Frequency Scaling:
+     * - Scales between 160 MHz active and 48 MHz XTAL idle (disabling PLL in WFI).
+     * - light_sleep_enable = false keeps locked silicon PMP CSRs live (never
+     *   spilled/restored via DRAM), preserves GPIO4 active output latches, and
+     *   avoids PMU_LP_TRIGGER_HP edge-wakeup races during PMU sleep transitions.
+     * - esp_pm_impl_isr_hook() automatically acquires ESP_PM_CPU_FREQ_MAX (160 MHz)
+     *   before bist_hd_agent audits or GPIO4 15 us dark-pulse critical sections run. */
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .min_freq_mhz = (int)(xtal_hz / 1000000U),
+        .light_sleep_enable = false,
+    };
+    esp_err_t pm_err = esp_pm_configure(&pm_cfg);
+    if (pm_err == ESP_OK) {
+        ESP_LOGI(TAG, "FFI DFS + Tickless WFI active (max=%d MHz, min=%d MHz XTAL, light_sleep=DISABLED)",
+                 pm_cfg.max_freq_mhz, pm_cfg.min_freq_mhz);
+    } else {
+        ESP_LOGW(TAG, "esp_pm_configure warning: %s", esp_err_to_name(pm_err));
+    }
+#endif
+}
 
 static void log_telemetry_summary(const app_telemetry_t *tel)
 {
@@ -97,8 +131,10 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
 
     ESP_LOGI(TAG, "==========================================================");
-    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Iteration 5");
+    ESP_LOGI(TAG, " ESP-SensairShuttle IEC 60730 CO2 Safety Demo - Low Power");
     ESP_LOGI(TAG, "==========================================================");
+
+    configure_ffi_power_management();
 
     /* Phase 1: Initialize NVS Flash and 1.83" LCD HMI before starting LP
      * Companion supervision so SPI LCD reset (~150 ms) and NVS initialization
