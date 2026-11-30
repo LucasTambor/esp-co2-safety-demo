@@ -94,6 +94,18 @@ esp_err_t co2_sensor_init(void);
  */
 esp_err_t co2_sensor_service(co2_sensor_reading_t *out);
 
+/**
+ * @brief Non-intrusive 20 ms I2C0 health probe reading BME690 CHIP_ID (0x61).
+ *
+ * Used by the QM HMI display sleep state machine immediately after gating the
+ * shared V1.0 LCD_3V3 rail (Q2 / GPIO5) to verify that an unpowered CST816S
+ * touch IC does not clamp SDA/SCL via ESD protection diodes (SR-9 / SR-12 FFI).
+ * Does not disturb ongoing forced-mode heating or fault counters.
+ *
+ * @return true if BME690 responds with chip_id == 0x61 within 20 ms, false otherwise
+ */
+bool co2_sensor_check_bus_health(void);
+
 #ifdef __cplusplus
 }
 #endif

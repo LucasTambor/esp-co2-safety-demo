@@ -5,6 +5,7 @@
  */
 
 #include "ui_dashboard.h"
+#include "co2_sensor.h"
 #include "event_log.h"
 #include <stdio.h>
 #include <string.h>
@@ -12,8 +13,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "driver/gpio.h"
+#include "esp_lcd_panel_commands.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
@@ -25,17 +28,20 @@
 #include "esp_lvgl_port.h"
 #include "esp_lvgl_port_touch.h"
 
+#ifndef CONFIG_CO2_LCD_IDLE_TIMEOUT_SEC
+#define CONFIG_CO2_LCD_IDLE_TIMEOUT_SEC 20
+#endif
+
 static const char *TAG = "ui_dash";
 
 /* Minimum interval between full LVGL widget text updates (ms) */
-#define UI_REFRESH_INTERVAL_MS  200U
-#define UI_LOCK_TIMEOUT_MS      5U
-
-/* The SensairShuttle backlight is tied to the LCD power rail, so brightness
- * is a full-screen black overlay rather than a PWM. Idle touch time comes
- * from LVGL. A CO2 alarm or peripheral fault forces full brightness. */
-#define UI_SCREEN_DIM_IDLE_MS   30000U
-#define UI_SCREEN_DIM_OPA       LV_OPA_70
+#define UI_REFRESH_INTERVAL_MS     200U
+#define UI_LOCK_TIMEOUT_MS         5U
+#define UI_SCREEN_IDLE_SLEEP_MS    ((uint32_t)CONFIG_CO2_LCD_IDLE_TIMEOUT_SEC * 1000U)
+#define LCD_WAKE_RAIL_SETTLE_US    20000LL
+#define LCD_WAKE_SWRESET_WAIT_US   20000LL
+#define LCD_WAKE_SLPOUT_WAIT_US    120000LL
+#define ST7789_CMD_RAMCTRL_REG     0xB0U
 
 /* Dedicated Audible Buzzer Task Configuration (using bsp_audio.c):
  * Streams continuous 44.1 kHz 16-bit mono PCM buffers to the I2S PDM TX DMA
@@ -64,13 +70,27 @@ static int64_t s_last_ui_update_us = 0;
 static volatile app_state_t s_buzzer_target_state = APP_STATE_INIT;
 static TaskHandle_t s_buzzer_task_handle = NULL;
 
+typedef enum {
+    LCD_PWR_ACTIVE = 0,       /* Panel ON, LVGL tick + CST816S touch active */
+    LCD_PWR_SLEEPING,         /* lvgl_port_stop + ST7789 SLPIN/DISPOFF (+ Q2 off if FFI-safe) */
+    LCD_PWR_WAKE_RAIL_WAIT,   /* Q2 re-enabled; non-blocking 20 ms rail settle */
+    LCD_PWR_WAKE_RST_WAIT,    /* SWRESET (0x01) sent; non-blocking 20 ms wait */
+    LCD_PWR_WAKE_SLPOUT_WAIT, /* SLPOUT (0x11) sent; non-blocking 120 ms charge-pump wait */
+} lcd_pwr_state_t;
+
 static esp_codec_dev_handle_t s_spk_codec = NULL;
 static int16_t s_buzzer_tone_pcm[BUZZER_CHUNK_SAMPLES];
 static int16_t s_buzzer_tx_pcm[BUZZER_CHUNK_SAMPLES];
 static lv_display_t *s_disp = NULL;
+static esp_lcd_panel_handle_t s_panel_handle = NULL;
+static esp_lcd_panel_io_handle_t s_io_handle = NULL;
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
-static lv_obj_t *s_dim_overlay = NULL;
-static bool s_screen_dimmed = false;
+static lcd_pwr_state_t s_lcd_pwr_state = LCD_PWR_ACTIVE;
+static int64_t s_lcd_wake_step_us = 0;
+static bool s_lcd_rail_gated = false;
+static bool s_lcd_rail_gate_unsafe = false;
+static bool s_lcd_needs_reinit = false;
+static volatile bool s_wake_requested = false;
 
 /* Root 3-Screen Horizontal Tileview:
  *  - Tile (0, 0): System Event Log (swipe left -> Main Dashboard)
@@ -731,55 +751,153 @@ static void build_dashboard_widgets(void)
     /* Boot onto the Main Safety Dashboard in the center tile */
     lv_obj_update_layout(s_tileview);
     lv_tileview_set_tile(s_tileview, s_tile_main, LV_ANIM_OFF);
-
-    /* Covers all three tiles. Not clickable, so a touch still reaches the
-     * tileview and restarts LVGL's idle timer. Hidden until the idle
-     * timeout dims the panel. */
-    s_dim_overlay = lv_obj_create(scr);
-    lv_obj_set_pos(s_dim_overlay, 0, 0);
-    lv_obj_set_size(s_dim_overlay, BSP_LCD_H_RES, BSP_LCD_V_RES);
-    lv_obj_set_style_bg_color(s_dim_overlay, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_dim_overlay, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_dim_overlay, 0, 0);
-    lv_obj_set_style_radius(s_dim_overlay, 0, 0);
-    lv_obj_set_style_pad_all(s_dim_overlay, 0, 0);
-    lv_obj_set_clickable(s_dim_overlay, false);
-    lv_obj_set_scrollable(s_dim_overlay, false);
-    lv_obj_set_hidden(s_dim_overlay, true);
-    lv_obj_move_foreground(s_dim_overlay);
 }
 
-static void screen_dim_service(bool alarm)
+void ui_dashboard_notify_activity(void)
 {
-    if (s_dim_overlay == NULL || s_disp == NULL) {
+    s_wake_requested = true;
+}
+
+static void lcd_power_service(app_state_t state, int64_t now_us)
+{
+    if (s_disp == NULL || s_panel_handle == NULL || s_io_handle == NULL) {
         return;
     }
 
-    /* Keep the idle timer at zero for the whole alarm so the panel stays
-     * bright, then gets a fresh idle window after the alarm clears. */
-    if (alarm) {
+    /* Any non-NORMAL state (INIT, WARNING, CO2_ALARM, PERIPH_FAULT) forces the
+     * LCD awake (and powers Q2 AUDIO_3V3 + LCD_3V3 before the buzzer starts). */
+    bool must_stay_awake = (state != APP_STATE_NORMAL);
+    bool user_wake = s_wake_requested;
+
+    if (s_lcd_pwr_state == LCD_PWR_ACTIVE) {
+        if (must_stay_awake || user_wake) {
+            s_wake_requested = false;
+            if (bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
+                lv_display_trigger_activity(s_disp);
+                bsp_display_unlock();
+            }
+            return;
+        }
+
+        if (!bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
+            return;
+        }
+        uint32_t inactive_ms = lv_display_get_inactive_time(s_disp);
+        if (inactive_ms < UI_SCREEN_IDLE_SLEEP_MS) {
+            bsp_display_unlock();
+            return;
+        }
+
+        /* 1. Stop LVGL tick esp_timer (100 Hz) and CST816S touch I2C0 polling (33 Hz)
+         *    FIRST while holding LVGL lock so lvgl_port_touchpad_read() never runs
+         *    against a sleeping/unpowered touch controller (SR-9 / SR-12 FFI). */
+        (void)lvgl_port_stop();
+
+        /* 2. Put ST7789P3 into Display-Off + Sleep-In (< 10 uA controller current) */
+        (void)esp_lcd_panel_disp_on_off(s_panel_handle, false);
+        (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SLPIN, NULL, 0);
+        bsp_display_unlock();
+
+        /* 3. FFI-Verified LCD_3V3 Rail Gate (GPIO5 / P-MOSFET Q2):
+         *    Cuts ~25-30 mA hardwired backlight if BME690 on shared I2C_NUM_0 remains
+         *    unaffected. If V1.0 CST816S ESD diodes clamp SDA/SCL when LCD_3V3=0V,
+         *    immediately restore Q2 in <5 ms and latch safe controller sleep. */
+        s_lcd_rail_gated = false;
+        if (!s_lcd_rail_gate_unsafe) {
+            (void)bsp_feature_enable(BSP_FEATURE_LCD, false);
+            esp_rom_delay_us(2000U);
+            if (co2_sensor_check_bus_health()) {
+                s_lcd_rail_gated = true;
+                ESP_LOGI(TAG, "LCD idle sleep: Q2 backlight rail OFF, LVGL & touch I2C0 stopped (BME690 I2C0 FFI PASS)");
+            } else {
+                (void)bsp_feature_enable(BSP_FEATURE_LCD, true);
+                esp_rom_delay_us(3000U);
+                s_lcd_rail_gate_unsafe = true;
+                s_lcd_needs_reinit = true;
+                (void)esp_lcd_panel_disp_on_off(s_panel_handle, false);
+                (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SLPIN, NULL, 0);
+                ESP_LOGW(TAG, "LCD idle sleep: V1.0 CST816S clamps shared I2C0 at LCD_3V3=0V -> restored Q2 in <5ms, latched SLPIN+DISPOFF + LVGL/touch stop (BME690 FFI protected)");
+            }
+        } else {
+            ESP_LOGI(TAG, "LCD idle sleep: SLPIN+DISPOFF active, LVGL & touch I2C0 stopped");
+        }
+
+        s_lcd_pwr_state = LCD_PWR_SLEEPING;
+        return;
+    }
+
+    if (s_lcd_pwr_state == LCD_PWR_SLEEPING) {
+        if (!must_stay_awake && !user_wake) {
+            return;
+        }
+        s_wake_requested = false;
+
+        if (s_lcd_rail_gated) {
+            /* Restore Q2 (LCD_3V3 + AUDIO_3V3) immediately with zero blocking delay */
+            (void)bsp_feature_enable(BSP_FEATURE_LCD, true);
+            s_lcd_rail_gated = false;
+            s_lcd_needs_reinit = true;
+            s_lcd_wake_step_us = now_us;
+            s_lcd_pwr_state = LCD_PWR_WAKE_RAIL_WAIT;
+        } else if (s_lcd_needs_reinit) {
+            (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SWRESET, NULL, 0);
+            s_lcd_wake_step_us = now_us;
+            s_lcd_pwr_state = LCD_PWR_WAKE_RST_WAIT;
+        } else {
+            (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SLPOUT, NULL, 0);
+            s_lcd_wake_step_us = now_us;
+            s_lcd_pwr_state = LCD_PWR_WAKE_SLPOUT_WAIT;
+        }
+        return;
+    }
+
+    if (s_lcd_pwr_state == LCD_PWR_WAKE_RAIL_WAIT) {
+        if ((now_us - s_lcd_wake_step_us) >= LCD_WAKE_RAIL_SETTLE_US) {
+            (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SWRESET, NULL, 0);
+            s_lcd_wake_step_us = now_us;
+            s_lcd_pwr_state = LCD_PWR_WAKE_RST_WAIT;
+        }
+        return;
+    }
+
+    if (s_lcd_pwr_state == LCD_PWR_WAKE_RST_WAIT) {
+        if ((now_us - s_lcd_wake_step_us) >= LCD_WAKE_SWRESET_WAIT_US) {
+            (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_SLPOUT, NULL, 0);
+            s_lcd_wake_step_us = now_us;
+            s_lcd_pwr_state = LCD_PWR_WAKE_SLPOUT_WAIT;
+        }
+        return;
+    }
+
+    if (s_lcd_pwr_state == LCD_PWR_WAKE_SLPOUT_WAIT) {
+        if ((now_us - s_lcd_wake_step_us) < LCD_WAKE_SLPOUT_WAIT_US) {
+            return;
+        }
+        if (!bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
+            return;
+        }
+
+        if (s_lcd_needs_reinit) {
+            const uint8_t madctl = 0x00U;
+            const uint8_t colmod = 0x55U;
+            const uint8_t ramctl[2] = { 0x00U, 0xF0U };
+            (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_MADCTL, &madctl, 1);
+            (void)esp_lcd_panel_io_tx_param(s_io_handle, LCD_CMD_COLMOD, &colmod, 1);
+            (void)esp_lcd_panel_io_tx_param(s_io_handle, ST7789_CMD_RAMCTRL_REG, ramctl, sizeof(ramctl));
+            (void)esp_lcd_panel_invert_color(s_panel_handle, true);
+            s_lcd_needs_reinit = false;
+        }
+
+        (void)esp_lcd_panel_disp_on_off(s_panel_handle, true);
+        (void)lvgl_port_resume();
         lv_display_trigger_activity(s_disp);
+        lv_obj_invalidate(lv_screen_active());
+        (void)lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, NULL);
+        s_lcd_pwr_state = LCD_PWR_ACTIVE;
+        s_last_ui_update_us = 0;
+        bsp_display_unlock();
+        ESP_LOGI(TAG, "LCD awake and active");
     }
-
-    bool want_dim = !alarm &&
-                    (lv_display_get_inactive_time(s_disp) >= UI_SCREEN_DIM_IDLE_MS);
-    if (want_dim == s_screen_dimmed) {
-        return;
-    }
-
-    if (!bsp_display_lock(UI_LOCK_TIMEOUT_MS)) {
-        return;
-    }
-
-    if (want_dim) {
-        lv_obj_set_style_bg_opa(s_dim_overlay, UI_SCREEN_DIM_OPA, 0);
-        lv_obj_set_hidden(s_dim_overlay, false);
-    } else {
-        lv_obj_set_hidden(s_dim_overlay, true);
-    }
-    s_screen_dimmed = want_dim;
-    bsp_display_unlock();
-    ESP_LOGI(TAG, "LCD %s", want_dim ? "dimmed" : "full brightness");
 }
 
 /* CST816S raw Y range on the 1.83" 240x284 P183B001-V4-CTP panel:
@@ -839,22 +957,22 @@ esp_err_t ui_dashboard_init(void)
     buzzer_audio_init();
 
     /* 2. Initialize 1.83" 240x284 ST7789P3 SPI LCD via BSP.
-     *    Allocate LVGL draw buffers in PSRAM (buff_spiram = true) so SPI LCD DMA stays
-     *    outside the internal SRAM span marched by BIST_HD_AUDIT_RAM ([ISS-004]). */
-    const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+     *    Use 10 ms LVGL tick (100 Hz, aligned with FreeRTOS tick) and 2000 ms max
+     *    task sleep so tickless WFI stays quiescent when idle or stopped. */
+    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_cfg.timer_period_ms = 10;
+    lvgl_cfg.task_max_sleep_ms = 2000;
     ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
 
-    esp_lcd_panel_handle_t panel_handle = NULL;
-    esp_lcd_panel_io_handle_t io_handle = NULL;
     const bsp_display_config_t bsp_disp_cfg = {
         .max_transfer_sz = (BSP_LCD_H_RES * 20) * sizeof(uint16_t),
     };
-    ESP_ERROR_CHECK(bsp_display_new(&bsp_disp_cfg, &panel_handle, &io_handle));
-    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
+    ESP_ERROR_CHECK(bsp_display_new(&bsp_disp_cfg, &s_panel_handle, &s_io_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel_handle, true));
 
     const lvgl_port_display_cfg_t disp_cfg = {
-        .io_handle = io_handle,
-        .panel_handle = panel_handle,
+        .io_handle = s_io_handle,
+        .panel_handle = s_panel_handle,
         .buffer_size = BSP_LCD_H_RES * 20,
         .double_buffer = false,
         .hres = BSP_LCD_H_RES,
@@ -930,11 +1048,15 @@ void ui_dashboard_update(const app_telemetry_t *tel)
 
     int64_t now_us = esp_timer_get_time();
 
+    /* Run LCD power state machine BEFORE update_buzzer_state() so if Q2 (which
+     * supplies both LCD_3V3 and AUDIO_3V3 on V1.0) was gated off, Q2 is restored
+     * immediately before the NS4150B speaker amplifier wakes for an alarm. */
+    lcd_power_service(tel->state, now_us);
     update_buzzer_state(tel->state);
 
-    bool screen_alarm = (tel->state == APP_STATE_CO2_ALARM ||
-                         tel->state == APP_STATE_PERIPH_FAULT);
-    screen_dim_service(screen_alarm);
+    if (s_lcd_pwr_state != LCD_PWR_ACTIVE) {
+        return;
+    }
 
     uint32_t cur_log_gen = event_log_get_generation();
     bool log_dirty = (cur_log_gen != s_last_log_gen);

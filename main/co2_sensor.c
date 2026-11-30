@@ -597,3 +597,18 @@ esp_err_t co2_sensor_service(co2_sensor_reading_t *out)
 
     return s_state.plausible ? ESP_OK : ESP_FAIL;
 }
+
+bool co2_sensor_check_bus_health(void)
+{
+    if (!s_state.initialized || s_bme_i2c_dev == NULL) {
+        return false;
+    }
+
+    uint8_t reg_addr = BME69X_REG_CHIP_ID;
+    uint8_t chip_id = 0U;
+    esp_err_t err = i2c_master_transmit_receive(s_bme_i2c_dev,
+                                                &reg_addr, 1U,
+                                                &chip_id, 1U,
+                                                20);
+    return (err == ESP_OK) && (chip_id == BME69X_CHIP_ID);
+}

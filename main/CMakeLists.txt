@@ -13,7 +13,7 @@ set(app_sources
 
 idf_component_register(SRCS ${app_sources}
                        INCLUDE_DIRS "."
-                       REQUIRES ulp esp-bist esp_driver_gpio esp_timer esp_pm esp_hw_support nvs_flash esp_wifi esp_event bme690 i2c_bus esp_sensairshuttle esp_lcd_touch esp_lvgl_port esp_rainmaker rmaker_app_network
+                       REQUIRES ulp esp-bist esp_driver_gpio esp_timer esp_pm esp_hw_support nvs_flash esp_wifi esp_event bme690 i2c_bus esp_sensairshuttle esp_lcd esp_lcd_touch esp_lvgl_port esp_rainmaker rmaker_app_network
                        WHOLE_ARCHIVE)
 
 ulp_add_project("ulp_co2_safety" "${CMAKE_CURRENT_LIST_DIR}/ulp/"

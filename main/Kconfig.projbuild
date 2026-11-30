@@ -125,9 +125,20 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
         default 28
         help
             Active-LOW user button on ESP-SensairShuttle v1.0 (GPIO28).
-            - Short press (< 1.5 s): Acknowledge / unlatch cleared CO2 alarm.
-            - Long press  (>= 3.0 s): Inject simulated HP host hang (checkpoint
+            - Short press (< 2.5 s): Wake sleeping LCD / Acknowledge cleared CO2 alarm.
+            - Long press  (>= 2.5 s): Inject simulated HP host hang (checkpoint
               starvation) to demonstrate LP companion WDT fail-safe reset.
+
+    config CO2_LCD_IDLE_TIMEOUT_SEC
+        int "LCD Idle Sleep Timeout in Normal State (seconds)"
+        range 5 3600
+        default 20
+        help
+            Seconds of touch/button inactivity in APP_STATE_NORMAL before the
+            HMI stops LVGL + CST816S touch I2C0 polling (lvgl_port_stop), puts
+            the ST7789P3 controller into SLPIN+DISPOFF, and gates LCD_3V3 (Q2)
+            if BME690 shared-I2C0 health verification passes. Any GPIO28 button
+            press or WARNING / CO2_ALARM / PERIPH_FAULT wakes the LCD immediately.
 
     menu "ESP RainMaker IIoT Cloud Configuration"
 

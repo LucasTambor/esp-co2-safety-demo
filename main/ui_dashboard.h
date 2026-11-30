@@ -56,6 +56,14 @@ esp_err_t ui_dashboard_init(void);
  */
 void ui_dashboard_update(const app_telemetry_t *tel);
 
+/**
+ * @brief Signal external user activity (e.g. GPIO28 button press) to wake a
+ *        sleeping LCD panel or reset its idle sleep countdown.
+ *
+ * Lockless and non-blocking; safe to invoke from any task context.
+ */
+void ui_dashboard_notify_activity(void);
+
 #ifdef __cplusplus
 }
 #endif
