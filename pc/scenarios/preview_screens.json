@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "timeout_seconds": 30,
+  "checks": [
+    "boots on center safety dashboard",
+    "swipe left to rainmaker qr tile",
+    "swipe right to system log tile",
+    "clear log button clears entries"
+  ],
+  "steps": [
+    { "action": "wait_component", "name": "dashboard_flow", "value": 1, "max_frames": 60, "check": "boots on center safety dashboard" },
+    { "action": "screenshot", "file": "01_safety_dashboard.png" },
+
+    { "action": "drag", "x1": 210, "y1": 140, "x2": 30, "y2": 140 },
+    { "action": "wait_component", "name": "dashboard_flow", "value": 2, "max_frames": 120, "check": "swipe left to rainmaker qr tile" },
+    { "action": "screenshot", "file": "02_rainmaker_qr.png" },
+
+    { "action": "drag", "x1": 30, "y1": 140, "x2": 210, "y2": 140 },
+    { "action": "wait_component", "name": "dashboard_flow", "value": 1, "max_frames": 120 },
+
+    { "action": "drag", "x1": 30, "y1": 20, "x2": 210, "y2": 20 },
+    { "action": "wait_component", "name": "dashboard_flow", "value": 0, "max_frames": 120, "check": "swipe right to system log tile" },
+    { "action": "screenshot", "file": "03_system_event_log.png" },
+
+    { "action": "tap", "name": "btn_clear", "callbacks": ["clear_log_click"], "check": "clear log button clears entries" },
+    { "action": "wait_visible", "name": "lbl_log_empty", "visible": true, "max_frames": 60, "check": "clear log button clears entries" },
+    { "action": "screenshot", "file": "04_system_log_cleared.png" }
+  ]
+}

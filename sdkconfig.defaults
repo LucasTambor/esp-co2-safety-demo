@@ -6,10 +6,10 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 
-# Enable 8 MB PSRAM on ESP32-C5-WROOM-1-N16R8 (used for LVGL draw buffers,
-# RainMaker/LVGL heap objects, NimBLE, and Wi-Fi/LWIP/TLS allocations so
+# Enable 8 MB PSRAM on ESP32-C5-WROOM-1-N16R8 (used for ESP-GSP stacks/surfaces,
+# RainMaker/UI heap objects, NimBLE, and Wi-Fi/LWIP/TLS allocations so
 # internal SRAM stays free for FreeRTOS task stacks and BIST_HD_AUDIT_RAM
-# stays fast within the 5 ms IRQ latency budget)
+# stays fast within the IRQ latency budget)
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256
@@ -38,19 +38,21 @@ CONFIG_IEEE802154_ENABLED=n
 CONFIG_CODEC_DUMMY_SUPPORT=y
 CONFIG_CODEC_DATA_ADC_SUPPORT=y
 
-# LVGL Fonts, Widgets & PSRAM Allocator for 240x284 Industrial Dashboard + Swipeable QR Screen
-# Use CONFIG_LV_USE_CLIB_MALLOC=y so LVGL allocates from the 8 MB PSRAM heap
-# instead of reserving a 64 KB static array (work_mem_int) in internal .dram0.bss!
-CONFIG_LV_USE_CLIB_MALLOC=y
-CONFIG_LV_USE_CLIB_STRING=y
-CONFIG_LV_USE_CLIB_SPRINTF=y
-CONFIG_LV_FONT_MONTSERRAT_10=y
-CONFIG_LV_FONT_MONTSERRAT_12=y
-CONFIG_LV_FONT_MONTSERRAT_14=y
-CONFIG_LV_FONT_MONTSERRAT_28=y
-CONFIG_LV_USE_QRCODE=y
-CONFIG_LV_USE_CANVAS=y
-CONFIG_LV_USE_TILEVIEW=y
+# ESP-GSP AOT UI Framework (240x284 RGB565 Industrial Dashboard + 3-Screen PageFlow)
+# - Enlarge main_task stack to 20 KiB for startup GSPB CRC/resource checks
+# - Place GSP render task stack (12 KiB) in 8 MB PSRAM to preserve internal SRAM
+# - Prune unused JPEG/PNG/EAF/Vector/Procedural/Async-Decode modules for Flash, SRAM & WFI savings
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=20480
+CONFIG_FREERTOS_SUPPORT_STATIC_ALLOCATION=y
+CONFIG_ESP_GSP_RENDER_TASK_STACK_PSRAM=y
+CONFIG_ESP_GSP_RENDER_TASK_PRIORITY=4
+CONFIG_ESP_GSP_CANVAS_SLOTS=1
+CONFIG_ESP_GSP_ENABLE_JPEG=n
+CONFIG_ESP_GSP_ENABLE_PNG=n
+CONFIG_ESP_GSP_ENABLE_EAF=n
+CONFIG_ESP_GSP_ENABLE_VECTOR=n
+CONFIG_ESP_GSP_ENABLE_PROCEDURAL=n
+CONFIG_ESP_GSP_ENABLE_ASYNC_DECODE=n
 
 # ESP RainMaker IIoT Cloud & BLE Assisted Claiming / Provisioning (ESP32-C5)
 # Use Protocomm Security Version 1 (X25519 + AES-CTR + PoP) for universal

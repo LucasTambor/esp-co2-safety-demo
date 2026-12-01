@@ -4,6 +4,7 @@ A reference application and reproduction guide demonstrating an **IEC 60730-1 An
 
 The project uses the following components from the ESP Component Registry:
 - [`espressif/esp-bist`](https://components.espressif.com/components/espressif/esp-bist): `v2.0.0-rc.2` (Built-In Self-Test library for Class B safety)
+- [`espressif/esp-gsp`](https://components.espressif.com/components/espressif/esp-gsp): `^1.10.4` (Ahead-of-Time compiled embedded UI framework)
 - [`espressif/bme690`](https://components.espressif.com/components/espressif/bme690): `^1.1.0` (Gas, pressure, temperature, and humidity sensor driver)
 - [`espressif/esp_sensairshuttle`](https://components.espressif.com/components/espressif/esp_sensairshuttle): `^1.0.0` (Board Support Package for ESP-SensairShuttle)
 - [`espressif/esp_rainmaker`](https://components.espressif.com/components/espressif/esp_rainmaker): `^1.17.0` (IIoT Cloud framework)
@@ -64,12 +65,12 @@ flowchart TB
    - Evaluates application-level peripheral plausibility (`co2_sensor_service()` and `relay_actuator_verify_readback()`) and bitwise-inverted shadow data integrity in `.dram0.bss`.
    - Calls `bist_hd_checkpoint_reached()` **only** when all peripheral and data integrity checks pass.
    - Reads `LP_STATUS` and HDA audit records strictly as **read-only telemetry** (`app_telemetry_t`) for serial logging and HMI display.
-4. **HP-Core Industrial HMI Dashboard (`ui_dashboard` in `main/ui_dashboard.c`) — Non-Interfering Observer**:
-   - Renders a 3-screen horizontal `lv_tileview` on the 1.83" 240x284 ST7789P3 LCD (with CST816S capacitive touch) and on-demand I2S0 PDM buzzer:
-     - **Screen 1 (Center Tile)**: Live eCO2 process telemetry, relay contact and readback status, mailbox communication counters, and granular LP/HP BIST status badges.
-     - **Screen 2 (Right Tile, swipe left)**: Scannable ESP RainMaker BLE Provisioning QR Code (`lv_qrcode`) and live Wi-Fi 6 / Cloud connection status.
-     - **Screen 3 (Left Tile, swipe right)**: 32-entry scrollable system event log recording timestamped lifecycle, alarm, and fault events.
-   - Allocates LVGL draw buffers in external 8 MB PSRAM (`buff_spiram = true`) so SPI DMA never collides with internal SRAM marched by `BIST_HD_AUDIT_RAM`.
+4. **HP-Core Industrial HMI Dashboard (`ui_dashboard` + `main/ui/*`) — Non-Interfering Observer**:
+   - Renders a 3-screen horizontal **ESP-GSP** `page_flow` (`scenes/main.json`, compiled ahead-of-time into `bundle.gspb`) on the 1.83" 240x284 ST7789P3 LCD (with CST816S capacitive touch) and on-demand I2S0 PDM buzzer:
+     - **Screen 1 (Center Page)**: Live eCO2 process telemetry, relay contact and readback status, mailbox communication counters, and granular LP/HP BIST status badges.
+     - **Screen 2 (Right Page, swipe left)**: Scannable ESP RainMaker BLE Provisioning QR Code (`qrcodegen` Canvas direct-draw) and live Wi-Fi 6 / Cloud connection status.
+     - **Screen 3 (Left Page, swipe right)**: 32-entry recycled `list` recording timestamped lifecycle, alarm, and fault events.
+   - Hands off `app_telemetry_t` wait-free (`< 5 us`) from `main_task` (`priority 10`) to a dedicated low-priority `hmi_worker` (`priority 3`, PSRAM stack) and places the single `240x20` `esp_display_present` SPI DMA draw stripe in `.dram0.safe_ram` (`s_safe_dma_pool`) outside the internal SRAM span marched by `BIST_HD_AUDIT_RAM`.
 5. **HP-Core ESP RainMaker IIoT Agent (`iiot_rainmaker` in `main/iiot_rainmaker.c`) — Cloud Telemetry & Alerting**:
    - Connects over Wi-Fi 6 to the ESP RainMaker mTLS MQTT broker with buffers allocated in PSRAM.
    - Publishes telemetry (`eCO2`, `IAQ`, `Temperature`, `Humidity`, `Relay State`, `BIST Diagnostics`) and dispatches push alerts on warning, alarm, or peripheral fault.
@@ -182,6 +183,8 @@ dependencies:
     version: "^1.1.0"
   espressif/esp_sensairshuttle:
     version: "^1.0.0"
+  espressif/esp-gsp:
+    version: "^1.10.4"
   espressif/esp_rainmaker:
     version: "^1.17.0"
   espressif/rmaker_app_network:
@@ -211,7 +214,7 @@ Upon successful boot, the serial monitor confirms post-boot BIST execution, peri
 ```text
 I (...) ui_dash: On-demand BSP Speaker buzzer task ready (I2S0 closed while idle)
 I (...) ESP-SensairShuttle: Display initialized with resolution 240x284
-I (...) ui_dash: 1.83" ST7789P3 LCD 3-screen tileview initialized (240x284)
+I (...) ui_dash: 1.83" ST7789P3 LCD 3-screen ESP-GSP PageFlow initialized (240x284)
 I (...) relay_io: Initialized fail-safe relay on GPIO4 (state=DE-ENERGIZED/LOW, readback=OK)
 I (...) app_ctrl: === Post-Boot LP BIST Telemetry (8000005bh) ===
 I (...) app_ctrl: Post-boot BIST: PASS
@@ -256,9 +259,16 @@ The system includes mechanisms to verify that safety supervisors detect and resp
 
 ### 5.3 Industrial HMI Navigation
 
-- **Screen 1 (Center)**: Real-time safety dashboard. Shows state banner, large 28-pt eCO2 readout, relay contact status, I/O pad readback indicator, mailbox counters, and 9 green/red BIST badges (6 LP-Core tests + 3 HP-Core host audits with execution times).
-- **Screen 2 (Swipe Left)**: ESP RainMaker BLE provisioning tile. Displays a high-contrast QR code (`lv_qrcode`), BLE service name (`PROV_xxxxxx`), Proof-of-Possession (PoP), and cloud connection status.
-- **Screen 3 (Swipe Right)**: System event log. Displays a scrollable list of the 32 most recent timestamped system events (boots, alarms, clears, acknowledgements, parameter updates, and fault records) with a "Clear Log" button.
+| Screen 1: Main Safety Dashboard | Screen 2: ESP RainMaker BLE QR |
+| :---: | :---: |
+| ![Screen 1 - Main Safety Dashboard](docs/images/screen1_safety_dashboard.png) | ![Screen 2 - ESP RainMaker BLE QR](docs/images/screen2_rainmaker_qr.png) |
+| **Screen 3: System Event Log** | **Screen 3: Cleared Event Log** |
+| ![Screen 3 - System Event Log](docs/images/screen3_system_log.png) | ![Screen 3 - Cleared Event Log](docs/images/screen3_system_log_cleared.png) |
+
+- **Screen 1 (Center)**: Real-time safety dashboard. Shows state banner, large 28-pt eCO2 readout, relay contact status, I/O pad readback indicator, mailbox counters, and 9 green/red BIST badges (6 LP-Core tests + 3 HP-Core host audits).
+- **Screen 2 (Swipe Left)**: ESP RainMaker BLE provisioning tile. Displays a high-contrast QR code (`qrcodegen` on ESP-GSP Canvas), BLE service name (`PROV_xxxxxx`), Proof-of-Possession (PoP), and cloud connection status.
+- **Screen 3 (Swipe Right)**: System event log. Displays a scrollable recycled `list` of the 32 most recent timestamped system events (boots, alarms, clears, acknowledgements, parameter updates, and fault records) with a "Clear Log" button.
+- **PC Simulator Preview (`pc/` & `scripts/preview_ui.sh`)**: Run `./scripts/preview_ui.sh --browser` for live interactive `240x284` WebUI preview or `./scripts/preview_ui.sh --screenshots` for automated headless PNG verification across all 3 pages.
 
 ### 5.4 ESP RainMaker Cloud Integration
 
@@ -276,7 +286,7 @@ The application supports low-power operation from a compact 200 mAh LiPo battery
 - **Dynamic Frequency Scaling (DFS)**: Automatically scales HP core frequency between 160 MHz active and 48 MHz XTAL idle (`CONFIG_PM_ENABLE=y`, `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`). Light sleep is disabled (`light_sleep_enable = false`) to keep locked PMP CSRs and GPIO output latches live without DRAM save/restore overhead.
 - **Supervision Cadence**: LP Companion loop interval is configured to `RUNTIME_INTERVAL_US = 120000` (`~135 ms` total loop period). This reduces HP RAM March-A CPU duty while remaining incommensurate with 102.4 ms Wi-Fi DTIM beacon intervals.
 - **Adaptive Sensor Cadence**: The BME690 operates in non-blocking forced mode, sampling every 3000 ms in clean air (`< 650 ppm`) and accelerating to 1000 ms when elevated gas concentrations are detected.
-- **Display Idle Sleep**: After 20 seconds of inactivity in `NORMAL` state, LVGL and CST816S I2C polling are stopped (`lvgl_port_stop()`) and a blackout frame is applied. If a capacitive touch controller shares `I2C_NUM_0`, the 3.3V rail is held active to avoid unpowered touch controller brownout on the shared sensor bus. The panel wakes immediately upon button press or alarm entry.
+- **Display Idle Sleep**: After 20 seconds of inactivity in `NORMAL` state, ESP-GSP rendering and CST816S I2C polling are quiesced (`esp_gsp_esp_lcd_pause()`) and a blackout frame is applied. If a capacitive touch controller shares `I2C_NUM_0`, the 3.3V rail is held active to avoid unpowered touch controller brownout on the shared sensor bus. The panel wakes immediately (`esp_gsp_esp_lcd_resume_paused()`) upon button press or alarm entry.
 - **On-Demand Audio Codec**: The I2S0 PDM audio channel and `NS4150B` amplifier (`GPIO1`) remain closed when idle, releasing APB frequency locks and halting DMA activity until an alarm occurs.
 - **Wi-Fi 6 Modem Sleep**: Operates in `WIFI_PS_MIN_MODEM` with a 14 dBm maximum TX power cap (`< 1C` current on a 200 mAh cell) and a 3-minute BLE provisioning timeout.
 
@@ -294,10 +304,16 @@ esp-co2-safety-demo/
 ├── HARDWARE_IMPROVEMENTS.md       # Board schematic improvement recommendations
 ├── SAFETY_GAPS_REPORT.md          # Product-level Class B gap analysis
 ├── README.md                      # This reproduction guide and architecture manual
+├── docs/images/                   # 240x284 HMI demo screen captures
+├── scenes/
+│   ├── main.json                  # Declarative 240x284 3-screen ESP-GSP scene
+│   └── assets/                    # Montserrat-Medium.ttf & QR Canvas placeholder
+├── pc/                            # Native ESP-GSP sim_bridge C backend & scenarios
+├── scripts/preview_ui.sh          # Browser WebUI & headless PNG capture helper
 └── main/
-    ├── CMakeLists.txt             # Component registration and ULP project hook
+    ├── CMakeLists.txt             # Component registration, GSP bundle & ULP hook
     ├── Kconfig.projbuild          # Application threshold and GPIO options
-    ├── idf_component.yml          # Registry dependencies (esp-bist v2.0.0-rc.2)
+    ├── idf_component.yml          # Registry dependencies (esp-bist, esp-gsp)
     ├── main.c                     # System entry point and top-level lifecycle
     ├── app_controller.c           # Supervised QM application controller
     ├── app_controller.h           # Application state and telemetry declarations
@@ -305,8 +321,12 @@ esp-co2-safety-demo/
     ├── co2_sensor.h               # Sensor interface and plausibility definitions
     ├── relay_actuator.c           # Fail-safe relay driver and pad readback diagnostics
     ├── relay_actuator.h           # Relay actuator API
-    ├── ui_dashboard.c             # 3-screen LVGL HMI and on-demand buzzer task
+    ├── ui_dashboard.c             # Asynchronous QM hmi_worker, sleep & buzzer task
     ├── ui_dashboard.h             # HMI interface declarations
+    ├── ui/
+    │   ├── display_hal.{c,h}      # ST7789P3 esp_display_present & CST816S HAL
+    │   ├── ui_core.{c,h}          # Portable ESP-GSP setters, list binder & QR draw
+    │   └── qrcodegen.{c,h}        # Portable ISO/IEC 18004 QR matrix encoder
     ├── iiot_rainmaker.c           # ESP RainMaker cloud reporting and BLE provisioning
     ├── iiot_rainmaker.h           # IIoT module interface
     ├── event_log.c                # Static RAM ring and NVS event logger
