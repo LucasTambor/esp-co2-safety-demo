@@ -16,7 +16,7 @@ set(app_sources
 
 idf_component_register(SRCS ${app_sources}
                        INCLUDE_DIRS "." "ui"
-                       REQUIRES ulp esp-bist esp_driver_gpio esp_timer esp_pm esp_hw_support nvs_flash esp_wifi esp_event bme690 i2c_bus esp_sensairshuttle esp_lcd esp_lcd_touch espressif__esp-gsp esp_rainmaker rmaker_app_network)
+                       REQUIRES ulp esp-bist esp_driver_gpio esp_timer esp_pm esp_hw_support nvs_flash esp_wifi esp_event bme690 bsec i2c_bus esp_sensairshuttle esp_lcd esp_lcd_touch espressif__esp-gsp esp_rainmaker rmaker_app_network)
 
 gsp_add_bundle(${COMPONENT_LIB})
 

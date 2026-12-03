@@ -83,13 +83,21 @@ static void seed_mock_telemetry(app_telemetry_t *tel)
     tel->sensor.plausible         = true;
     tel->sensor.chip_id           = 0x61U;
     tel->sensor.i2c_addr          = 0x76U;
+    tel->sensor.iaq_accuracy      = 0U;
+    tel->sensor.cal_window_days   = 4U;
+    tel->sensor.bsec_run_in_done  = false;
+    tel->sensor.bsec_stab_done    = true;
+    tel->sensor.warmup_elapsed_sec = 42U;
     tel->sensor.temperature_c     = 26.4f;
     tel->sensor.humidity_rh       = 51.2f;
     tel->sensor.pressure_hpa      = 925.5f;
     tel->sensor.gas_resistance_ohm = 84000.0f;
     tel->sensor.gas_baseline_ohm  = 84000.0f;
-    tel->sensor.eco2_ppm          = 432U;
-    tel->sensor.iaq_index         = 28U;
+    tel->sensor.gas_percentage    = 12.0f;
+    tel->sensor.eco2_ppm          = 500U;
+    tel->sensor.iaq_index         = 50U;
+    tel->sensor.static_iaq        = 50U;
+    tel->sensor.tvoc_ppb          = 50U;
     tel->sensor.sample_count      = 42U;
 
     tel->relay.gpio_num           = 4;

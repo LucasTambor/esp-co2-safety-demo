@@ -53,11 +53,10 @@ flowchart TB
 
 #### `PROD-GAP-2` (HIGH): Single-Sensor MOX Gas Conductance Drift & Poisoning (`BME690` vs. Redundant / NDIR Sensing)
 - **Current Product Implementation**:
-  - `main/co2_sensor.c` uses a single Bosch `BME690` heated metal-oxide (MOX) sensor (`320 C` hotplate) and computes equivalent CO2 (`eCO2`) from the ratio `gas_resistance_ohm / gas_baseline_ohm` (`compute_eco2_and_iaq()`, lines 115–194).
-  - When `raw_ratio > 0.85f`, the clean-air baseline adapts downward at `1.5%` per sample (`*baseline_inout = (*baseline_inout * 0.985f) + (gas_ohm * 0.015f)`).
+  - `main/co2_sensor.c` uses a single Bosch `BME690` heated metal-oxide (MOX) sensor (`320 C` hotplate) with Bosch Sensortec `BSEC v3.3.0.0` (`bme690_iaq_33v_3s_4d`) to compute equivalent CO2 (`BSEC_OUTPUT_CO2_EQUIVALENT`), freezing IAQ baseline adaptation (`BSEC_INPUT_DISABLE_BASELINE_TRACKER = 1`) whenever `eCO2 >= Warning`.
 - **Why This Blocks Product Certification**:
-  1. **Gradual Buildup Masking**: If ambient CO2/VOC concentration in a sealed room increases very slowly (`< 1%` resistance drop per minute over several hours), the `1.5%` downward baseline tracker will continuously adapt `gas_baseline_ohm` downward along with `gas_ohm`, keeping `ratio > 0.85f` (`eCO2 = 400 ppm`) and **masking a slow hazardous buildup**!
-  2. **MOX Catalyst Poisoning / True CO2 Blindness**: A MOX sensor responds to reducing gases (VOCs, H2, CO, exhaled breath volatiles) rather than absorbing \(4.26\,\mu\text{m}\) infrared light from \(\text{CO}_2\) molecules directly, and MOX surfaces can be poisoned by siloxanes (HMDS) while remaining inside the `[500 Ohm .. 50 MOhm]` static range check.
+  1. **Sub-Warning Gradual Buildup Masking**: If ambient VOC/CO2 concentration in a sealed room increases very slowly while remaining below `Warning` (`800 ppm`), background MOX baseline adaptation can still partially track gradual multi-day shifts.
+  2. **MOX Catalyst Poisoning / True CO2 Blindness**: A MOX sensor responds to reducing gases (VOCs, H2, CO, exhaled breath volatiles) rather than absorbing \(4.26\,\mu\text{m}\) infrared light from \(\text{CO}_2\) molecules directly, and MOX surfaces can be poisoned by siloxanes (HMDS) while remaining inside the `[100 Ohm .. 105 MOhm]` static range check.
 - **Required Product Remediation**:
   1. Remove continuous downward baseline adaptation during unventilated occupancy (or cap maximum downward baseline drift to `<= 5%` per 24-hour window and enforce an absolute minimum `gas_baseline_ohm` floor calibrated in NVS).
   2. For industrial CO2 safety shutoff certification, pair the `BME690` with a true NDIR/photoacoustic CO2 sensor (e.g., Sensirion SCD41 / Senseair S8 on I2C) and cross-check both channels (`|CO2_A - CO2_B| <= tolerance`).

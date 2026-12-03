@@ -75,6 +75,7 @@ typedef struct {
     /* Diff caches to suppress redundant async GSP command submissions */
     bool                cache_seeded;
     uint32_t            app_banner_col;
+    uint32_t            cal_badge_col;
     uint32_t            relay_badge_col;
     uint32_t            qr_status_col;
     uint32_t            lp_badge_cols[5];
@@ -86,6 +87,8 @@ typedef struct {
     char                hb_cloud_txt[16];
     char                hb_lp_txt[16];
     char                eco2_val_txt[24];
+    char                cal_badge_txt[16];
+    char                cal_info_txt[48];
     char                eco2_setpoints_txt[96];
     char                env_vals_txt[96];
     char                relay_state_txt[32];

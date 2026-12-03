@@ -55,24 +55,47 @@ menu "IEC 60730 CO2 Safety Demo Configuration"
             Driven LOW during sensor initialization to select primary I2C
             address 0x76 (BME69X_I2C_ADDR_LOW).
 
-    config CO2_SAMPLE_PERIOD_MS
-        int "Fast / Elevated-CO2 Sensor Sampling Period (ms)"
-        range 200 10000
-        default 1000
+    config CO2_BSEC_ACCEPT_LICENSE
+        bool "Accept Bosch Sensortec BSEC v3.3.0.0 Software License Agreement"
+        default n
         help
-            Interval in milliseconds between forced-mode BME690 environmental
-            and gas resistance measurements when eCO2 >= 650 ppm or a transient
-            bus retry is active.
+            Confirms that you have reviewed and accepted the proprietary
+            Bosch Sensortec Software License Agreement at:
+            https://www.bosch-sensortec.com/software-tools/software/bme688-and-bme690-software/
 
-    config CO2_LP_SAMPLE_PERIOD_MS
-        int "Low-Power Clean-Air Sensor Sampling Period (ms)"
-        range 1000 10000
-        default 3000
+            Bosch BSEC v3.3.0.0 (libalgobsec.a, headers, and BME690 config
+            blobs) is downloaded at CMake configure time into .cache/bsec/
+            (gitignored) and verified against pinned SHA-256 checksums.
+            Redistribution of Bosch BSEC binaries or derivative firmware is
+            subject to Bosch Sensortec's license terms.
+
+    config CO2_BSEC_OPERATING_AGE_28D
+        bool "Use 28-Day Bosch BSEC BME690 Calibration History (instead of 4-Day)"
+        default n
         help
-            Interval in milliseconds between forced-mode BME690 measurements
-            while ambient air is clean (eCO2 < 650 ppm). Reduces 320 C MOX
-            hotplate average current by ~3x on 200 mAh battery power while
-            automatically accelerating to CONFIG_CO2_SAMPLE_PERIOD_MS on gas rise.
+            Selects the Bosch BSEC v3.3.0.0 BME690 3.3V LP (0.333 Hz / 3 s)
+            IAQ configuration profile:
+            - n (default): bme690_iaq_33v_3s_4d (4-day background calibration)
+            - y          : bme690_iaq_33v_3s_28d (28-day background calibration)
+
+    config CO2_BSEC_TEMP_OFFSET_DECICELSIUS
+        int "Additional Board Self-Heating Offset for BSEC (0.1 deg C units)"
+        range 0 150
+        default 0
+        help
+            Additional enclosure/PCB self-heating offset in 0.1 deg C units
+            passed to Bosch BSEC via BSEC_INPUT_HEATSOURCE (e.g., 20 = 2.0 C).
+            Note: the 3.3V BME690 BSEC LP profile already compensates for
+            internal MOX hotplate self-heating automatically.
+
+    config CO2_BSEC_STATE_SAVE_MIN
+        int "Bosch BSEC NVS Calibration State Save Period (minutes, 0 = disabled)"
+        range 0 1440
+        default 360
+        help
+            Interval in minutes between background NVS snapshots of Bosch
+            BSEC's 197-byte learned baseline/calibration state once IAQ
+            accuracy >= 1. Set to 0 to disable NVS state persistence.
 
     config CO2_STUCK_SAMPLE_LIMIT
         int "Consecutive Identical Raw Samples Before Stuck-Sensor Fault"

@@ -97,8 +97,8 @@ static void log_telemetry_summary(const app_telemetry_t *tel)
 static void log_sensor_update(const app_telemetry_t *tel)
 {
     ESP_LOGI(TAG,
-             "[BME690 #%" PRIu32 " | AppState=%s] eCO2=%" PRIu16 " ppm (Warn=%" PRIu16 " Alarm=%" PRIu16 " Rec<=%" PRIu16 ") | "
-             "IAQ=%" PRIu16 " | T=%.2f C | RH=%.1f %% | P=%.1f hPa | Gas=%.0f Ohm (base=%.0f) | "
+             "[BME690+BSEC3 #%" PRIu32 " | AppState=%s] eCO2=%" PRIu16 " ppm (Warn=%" PRIu16 " Alarm=%" PRIu16 " Rec<=%" PRIu16 ") | "
+             "IAQ=%" PRIu16 " (acc=%u) | TVOC=%" PRIu16 " ppb | T=%.2f C | RH=%.1f %% | P=%.1f hPa | Gas=%.0f Ohm (comp=%.0f) | "
              "Relay=%s | plaus=%s (fault=0x%02" PRIx32 ")",
              tel->sensor.sample_count,
              app_state_to_str(tel->state),
@@ -107,6 +107,8 @@ static void log_sensor_update(const app_telemetry_t *tel)
              tel->alarm_threshold_ppm,
              tel->recovery_threshold_ppm,
              tel->sensor.iaq_index,
+             (unsigned)tel->sensor.iaq_accuracy,
+             tel->sensor.tvoc_ppb,
              tel->sensor.temperature_c,
              tel->sensor.humidity_rh,
              tel->sensor.pressure_hpa,

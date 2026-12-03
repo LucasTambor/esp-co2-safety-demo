@@ -1,5 +1,6 @@
 build/
 .sim_build/
+.cache/
 sdkconfig
 sdkconfig.old
 managed_components/

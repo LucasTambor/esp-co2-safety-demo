@@ -426,6 +426,56 @@ void ui_core_apply_telemetry(ui_core_t *core, const app_telemetry_t *tel)
     set_text_cached(ui, core->eco2_val_txt, sizeof(core->eco2_val_txt), force,
                     buf, gsp_main_lbl_eco2_val_set_text);
 
+    /* Bosch BSEC3 Calibration Period / Run-In & Accuracy Status Bar */
+    const uint8_t win_days = (tel->sensor.cal_window_days != 0U) ? tel->sensor.cal_window_days : 4U;
+    uint32_t cal_col = UI_COL_INIT_BLUE;
+    const char *cal_badge_str = "WARMUP";
+
+    if (tel->sensor.initialized && !tel->sensor.plausible) {
+        cal_col = UI_COL_ALARM_RED;
+        cal_badge_str = "SENS ERR";
+        snprintf(buf, sizeof(buf), "Fault 0x%02" PRIx32, tel->sensor.fault_mask);
+    } else if (!tel->sensor.has_valid_sample ||
+               (!tel->sensor.bsec_run_in_done && tel->sensor.iaq_accuracy == 0U)) {
+        const uint32_t mm = (tel->sensor.warmup_elapsed_sec / 60U) % 100U;
+        const uint32_t ss = tel->sensor.warmup_elapsed_sec % 60U;
+        cal_col = UI_COL_INIT_BLUE;
+        cal_badge_str = "WARMUP";
+        snprintf(buf, sizeof(buf), "Run-in %02" PRIu32 ":%02" PRIu32 "/~5m (%ud)",
+                 mm, ss, (unsigned)win_days);
+    } else {
+        switch (tel->sensor.iaq_accuracy) {
+        case 0U:
+            cal_col = UI_COL_INIT_BLUE;
+            cal_badge_str = "CAL 0/3";
+            snprintf(buf, sizeof(buf), "Stabilizing (%ud Win)", (unsigned)win_days);
+            break;
+        case 1U:
+            cal_col = UI_COL_WARN_AMBER;
+            cal_badge_str = "CAL 1/3";
+            snprintf(buf, sizeof(buf), "Learning (%ud Window)", (unsigned)win_days);
+            break;
+        case 2U:
+            cal_col = UI_COL_WARN_AMBER;
+            cal_badge_str = "CAL 2/3";
+            snprintf(buf, sizeof(buf), "Trimming (%ud Window)", (unsigned)win_days);
+            break;
+        case 3U:
+        default:
+            cal_col = UI_COL_OK_GREEN;
+            cal_badge_str = "CAL 3/3";
+            snprintf(buf, sizeof(buf), "Calibrated (%ud Win)", (unsigned)win_days);
+            break;
+        }
+    }
+
+    set_color_cached(ui, &core->cal_badge_col, force, cal_col,
+                     gsp_main_cal_badge_set_color_rgb888);
+    set_text_cached(ui, core->cal_badge_txt, sizeof(core->cal_badge_txt), force,
+                    cal_badge_str, gsp_main_lbl_cal_badge_set_text);
+    set_text_cached(ui, core->cal_info_txt, sizeof(core->cal_info_txt), force,
+                    buf, gsp_main_lbl_cal_info_set_text);
+
     snprintf(buf, sizeof(buf), "W:%" PRIu16 "  A:%" PRIu16 "  Rec<=%" PRIu16 " ppm",
              tel->warning_threshold_ppm,
              tel->alarm_threshold_ppm,
@@ -461,7 +511,9 @@ void ui_core_apply_telemetry(ui_core_t *core, const app_telemetry_t *tel)
     set_text_cached(ui, core->rdbk_io_txt, sizeof(core->rdbk_io_txt), force,
                     buf, gsp_main_lbl_rdbk_io_set_text);
 
-    snprintf(buf, sizeof(buf), "SENS:%s", tel->sensor.plausible ? "OK" : "ERR");
+    snprintf(buf, sizeof(buf), "SENS:%s ACC:%u",
+             tel->sensor.plausible ? "OK" : "ERR",
+             (unsigned)(tel->sensor.iaq_accuracy <= 3U ? tel->sensor.iaq_accuracy : 3U));
     set_text_cached(ui, core->rdbk_sens_txt, sizeof(core->rdbk_sens_txt), force,
                     buf, gsp_main_lbl_rdbk_sens_set_text);
 

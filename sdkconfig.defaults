@@ -38,6 +38,12 @@ CONFIG_IEEE802154_ENABLED=n
 CONFIG_CODEC_DUMMY_SUPPORT=y
 CONFIG_CODEC_DATA_ADC_SUPPORT=y
 
+# Bosch Sensortec BSEC v3.3.0.0 (BME690 IAQ / eCO2 Fusion Library)
+# Downloaded at CMake configure time into .cache/bsec/ (gitignored) and verified
+# by SHA-256. Use of Bosch BSEC is subject to the Bosch Sensortec Software
+# License Agreement: https://www.bosch-sensortec.com/software-tools/software/bme688-and-bme690-software/
+CONFIG_CO2_BSEC_ACCEPT_LICENSE=y
+
 # ESP-GSP AOT UI Framework (240x284 RGB565 Industrial Dashboard + 3-Screen PageFlow)
 # - Enlarge main_task stack to 20 KiB for startup GSPB CRC/resource checks
 # - Place GSP render task stack (12 KiB) in 8 MB PSRAM to preserve internal SRAM
