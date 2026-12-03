@@ -20,7 +20,7 @@ The **ESP32-C5** inside the **ESP-SensairShuttle** contains two independent RISC
 flowchart TB
     subgraph SoC["ESP32-C5 (ESP-SensairShuttle)"]
         subgraph LPCore["LP-Core RISC-V (Safety Supervisor / Bare-Metal ULP)"]
-            LPBIST["Post-Boot & Runtime LP BIST<br/>CPU, CSR, March X/A, Abraham, Flash CRC, Stack"]
+            LPBIST["Post-Boot & Runtime LP BIST<br/>CPU, CSR, March X/A, Flash CRC, Stack"]
             LPCOMP["Host Diagnostics Companion (bist_hd_companion)<br/>Q&A Generator, Checkpoint Monitor, Audit Scheduler"]
             LPWDT["LP Watchdog Timer (250 ms)<br/>Hardware Fail-Safe Reset"]
             LPBIST --> LPCOMP
@@ -84,7 +84,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **LP CPU Registers** | `bist_cpu_regs_test()` (`x1`–`x31`) | `bist_cpu_regs_test()` | LP Companion | H.2.16.5 |
 | **LP CSRs** | `bist_cpu_csr_regs_test()` | `bist_cpu_csr_regs_test()` | LP Companion | H.2.16.5 |
-| **LP SRAM** | Full `March X` + Full `Abraham` | Windowed `March A` + `Abraham` (`64 words`) | LP Companion | H.2.19.6 |
+| **LP SRAM** | Full `March X` | Windowed `March A` (`64 words`) | LP Companion | H.2.19.6 |
 | **LP Flash / Code** | `bist_flash_test()` (IEEE 802.3 CRC-32) | — | LP Companion | H.2.19.3.1 |
 | **LP Stack** | `bist_cpu_stack_overflow_init()` | `bist_cpu_stack_overflow_check()` | LP Companion | H.2.19.6 |
 | **HP CPU & CSRs** | — | `BIST_HD_AUDIT_CPU` & `BIST_HD_AUDIT_CSR` | LP Companion | H.2.16.5 |
@@ -216,12 +216,12 @@ I (...) ui_dash: On-demand BSP Speaker buzzer task ready (I2S0 closed while idle
 I (...) ESP-SensairShuttle: Display initialized with resolution 240x284
 I (...) ui_dash: 1.83" ST7789P3 LCD 3-screen ESP-GSP PageFlow initialized (240x284)
 I (...) relay_io: Initialized fail-safe relay on GPIO4 (state=DE-ENERGIZED/LOW, readback=OK)
-I (...) app_ctrl: === Post-Boot LP BIST Telemetry (8000005bh) ===
+I (...) app_ctrl: === Post-Boot LP BIST Telemetry (8000001bh) ===
 I (...) app_ctrl: Post-boot BIST: PASS
 I (...) relay_io: Post-boot I/O self-test: PASS (GPIO4 verified LOW / de-energized)
 I (...) co2_sensor: ShuttleBoard-BME690 initialized at I2C 0x76 (chip_id=0x61, meas_window=145 ms)
 I (...) app_ctrl: Application Controller initialized -> State=NORMAL, Relay=ENERGIZED (Warning=800 ppm, Alarm=1000 ppm, Recovery<=850 ppm)
-I (...) co2_safety: [Loop 10 | AppState=NORMAL | MBX=ACTIVE (RX=11 CKPT=10)] LP_BIST=PASS (40000067h) | HP_Audit=PASS [CPU=0ms CSR=0ms RAM=10ms] | Relay[GPIO4]=CLOSED/ENERGIZED (rdbk=1:OK)
+I (...) co2_safety: [Loop 10 | AppState=NORMAL | MBX=ACTIVE (RX=11 CKPT=10)] LP_BIST=PASS (40000027h) | HP_Audit=PASS [CPU=0ms CSR=0ms RAM=10ms] | Relay[GPIO4]=CLOSED/ENERGIZED (rdbk=1:OK)
 I (...) co2_safety: [BME690 #1 | AppState=NORMAL] eCO2=400 ppm (Warn=800 Alarm=1000 Rec<=850) | IAQ=25 | T=26.40 C | RH=51.2 % | P=925.5 hPa | Gas=84000 Ohm (base=84000) | Relay=CLOSED(1) | plaus=PASS (fault=0x00)
 ```
 
@@ -265,7 +265,7 @@ The system includes mechanisms to verify that safety supervisors detect and resp
 | **Screen 3: System Event Log** | **Screen 3: Cleared Event Log** |
 | ![Screen 3 - System Event Log](docs/images/screen3_system_log.png) | ![Screen 3 - Cleared Event Log](docs/images/screen3_system_log_cleared.png) |
 
-- **Screen 1 (Center)**: Real-time safety dashboard. Shows state banner, large 28-pt eCO2 readout, relay contact status, I/O pad readback indicator, mailbox counters, and 9 green/red BIST badges (6 LP-Core tests + 3 HP-Core host audits).
+- **Screen 1 (Center)**: Real-time safety dashboard. Shows state banner, large 28-pt eCO2 readout, relay contact status, I/O pad readback indicator, mailbox counters, and 8 green/red BIST badges (5 LP-Core tests + 3 HP-Core host audits).
 - **Screen 2 (Swipe Left)**: ESP RainMaker BLE provisioning tile. Displays a high-contrast QR code (`qrcodegen` on ESP-GSP Canvas), BLE service name (`PROV_xxxxxx`), Proof-of-Possession (PoP), and cloud connection status.
 - **Screen 3 (Swipe Right)**: System event log. Displays a scrollable recycled `list` of the 32 most recent timestamped system events (boots, alarms, clears, acknowledgements, parameter updates, and fault records) with a "Clear Log" button.
 - **PC Simulator Preview (`pc/` & `scripts/preview_ui.sh`)**: Run `./scripts/preview_ui.sh --browser` for live interactive `240x284` WebUI preview or `./scripts/preview_ui.sh --screenshots` for automated headless PNG verification across all 3 pages.

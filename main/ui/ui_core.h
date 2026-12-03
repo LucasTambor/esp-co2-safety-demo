@@ -77,7 +77,7 @@ typedef struct {
     uint32_t            app_banner_col;
     uint32_t            relay_badge_col;
     uint32_t            qr_status_col;
-    uint32_t            lp_badge_cols[6];
+    uint32_t            lp_badge_cols[5];
     uint32_t            hp_badge_cols[3];
     bool                log_empty_visible;
     bool                sleep_blackout_visible;

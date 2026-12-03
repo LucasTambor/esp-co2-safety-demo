@@ -15,10 +15,10 @@
  *     2. Process & Actuator Panel: Live eCO2 (ppm), Warning/Alarm/Recovery setpoints,
  *        Temperature (C), Humidity (%RH), Gas Resistance (kOhm), Relay coil state
  *        (CLOSED [GPIO4=1] vs OPEN [GPIO4=0]), and GPIO4 physical pad readback status.
- *     3. LP<->HP Mailbox Communication Bar: Raw LP_STATUS hex bitmask (e.g. 40000067h),
+ *     3. LP<->HP Mailbox Communication Bar: Raw LP_STATUS hex bitmask (e.g. 40000027h),
  *        LP RX frame counter, CKPT TX counter, and Q&A / IRQ link state.
  *     4. Granular IEC 60730 BIST & Host Audit Matrix:
- *        - LP-Core BIST badges: REG, CSR, MAR, ABR, STK, CRC
+ *        - LP-Core BIST badges: REG, CSR, MAR, STK, CRC
  *        - HP-Core Host Audit badges: CPU, CSR, RAM
  *  - Screen 2 (Right Page, swipe left): ESP RainMaker BLE QR & Cloud Status.
  *  - Screen 3 (Left Page, swipe right): Timestamped System Event Log (boots,

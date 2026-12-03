@@ -250,7 +250,6 @@ static void record_postboot_telemetry(uint32_t mask)
     s_tel.lp_bist.pb_cpu_reg        = (mask & BIST_HD_BIT_CPU_REG) != 0;
     s_tel.lp_bist.pb_cpu_csr        = (mask & BIST_HD_BIT_CPU_CSR) != 0;
     s_tel.lp_bist.pb_ram_march_x    = (mask & BIST_HD_BIT_RAM_X) != 0;
-    s_tel.lp_bist.pb_ram_abraham    = (mask & BIST_HD_BIT_ABRAHAM) != 0;
     s_tel.lp_bist.pb_flash_crc      = (mask & BIST_HD_BIT_FLASH) != 0;
     s_tel.lp_bist.postboot_all_pass = ((mask & BIST_HD_POSTBOOT_ALL_PASS) == BIST_HD_POSTBOOT_ALL_PASS);
 
@@ -258,7 +257,6 @@ static void record_postboot_telemetry(uint32_t mask)
     ESP_LOGI(TAG, "  CPU_REG    : %s", s_tel.lp_bist.pb_cpu_reg     ? "PASS" : "FAIL");
     ESP_LOGI(TAG, "  CPU_CSR    : %s", s_tel.lp_bist.pb_cpu_csr     ? "PASS" : "FAIL");
     ESP_LOGI(TAG, "  RAM_MARCH_X: %s", s_tel.lp_bist.pb_ram_march_x ? "PASS" : "FAIL");
-    ESP_LOGI(TAG, "  RAM_ABRAHAM: %s", s_tel.lp_bist.pb_ram_abraham ? "PASS" : "FAIL");
     ESP_LOGI(TAG, "  FLASH_CRC  : %s", s_tel.lp_bist.pb_flash_crc   ? "PASS" : "FAIL");
     ESP_LOGI(TAG, "Post-boot BIST: %s", s_tel.lp_bist.postboot_all_pass ? "PASS" : "FAIL");
 }
@@ -272,7 +270,6 @@ static void record_runtime_telemetry(uint32_t mask)
     s_tel.lp_bist.rt_cpu_reg       = (mask & BIST_HD_BIT_CPU_REG) != 0;
     s_tel.lp_bist.rt_cpu_csr       = (mask & BIST_HD_BIT_CPU_CSR) != 0;
     s_tel.lp_bist.rt_ram_march_a   = (mask & BIST_HD_BIT_RAM_A) != 0;
-    s_tel.lp_bist.rt_ram_abraham   = (mask & BIST_HD_BIT_ABRAHAM) != 0;
     s_tel.lp_bist.rt_stack_canary  = (mask & BIST_HD_BIT_STACK) != 0;
     s_tel.lp_bist.runtime_all_pass = ((mask & BIST_HD_RUNTIME_ALL_PASS) == BIST_HD_RUNTIME_ALL_PASS);
 }

@@ -52,19 +52,17 @@ static void seed_mock_telemetry(app_telemetry_t *tel)
 
     tel->lp_bist.postboot_received = true;
     tel->lp_bist.postboot_all_pass = true;
-    tel->lp_bist.postboot_raw_mask = 0x8000005BU;
+    tel->lp_bist.postboot_raw_mask = 0x8000001BU;
     tel->lp_bist.pb_cpu_reg       = true;
     tel->lp_bist.pb_cpu_csr       = true;
     tel->lp_bist.pb_ram_march_x   = true;
-    tel->lp_bist.pb_ram_abraham   = true;
     tel->lp_bist.pb_flash_crc     = true;
 
     tel->lp_bist.runtime_all_pass = true;
-    tel->lp_bist.runtime_raw_mask = 0x40000067U;
+    tel->lp_bist.runtime_raw_mask = 0x40000027U;
     tel->lp_bist.rt_cpu_reg       = true;
     tel->lp_bist.rt_cpu_csr       = true;
     tel->lp_bist.rt_ram_march_a   = true;
-    tel->lp_bist.rt_ram_abraham   = true;
     tel->lp_bist.rt_stack_canary  = true;
 
     tel->hp_audit.cpu_valid       = true;

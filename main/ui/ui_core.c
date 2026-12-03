@@ -485,12 +485,10 @@ void ui_core_apply_telemetry(ui_core_t *core, const app_telemetry_t *tel)
                      gsp_main_lp_badge_1_set_color_rgb888);
     set_badge_status(ui, &core->lp_badge_cols[2], force, lp_valid, tel->lp_bist.rt_ram_march_a,
                      gsp_main_lp_badge_2_set_color_rgb888);
-    set_badge_status(ui, &core->lp_badge_cols[3], force, lp_valid, tel->lp_bist.rt_ram_abraham,
+    set_badge_status(ui, &core->lp_badge_cols[3], force, lp_valid, tel->lp_bist.rt_stack_canary,
                      gsp_main_lp_badge_3_set_color_rgb888);
-    set_badge_status(ui, &core->lp_badge_cols[4], force, lp_valid, tel->lp_bist.rt_stack_canary,
+    set_badge_status(ui, &core->lp_badge_cols[4], force, tel->lp_bist.postboot_received, tel->lp_bist.pb_flash_crc,
                      gsp_main_lp_badge_4_set_color_rgb888);
-    set_badge_status(ui, &core->lp_badge_cols[5], force, tel->lp_bist.postboot_received, tel->lp_bist.pb_flash_crc,
-                     gsp_main_lp_badge_5_set_color_rgb888);
 
     set_badge_status(ui, &core->hp_badge_cols[0], force, tel->hp_audit.cpu_valid, tel->hp_audit.cpu_pass,
                      gsp_main_hp_badge_0_set_color_rgb888);

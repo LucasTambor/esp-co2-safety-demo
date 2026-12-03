@@ -112,19 +112,17 @@ typedef struct {
 typedef struct {
     bool postboot_received;      /**< true once BIST_HD_BIT_POSTBOOT frame received */
     bool postboot_all_pass;      /**< true if all expected post-boot bits were set */
-    uint32_t postboot_raw_mask;  /**< Raw 32-bit post-boot LP_STATUS payload (e.g. 0x8000005B) */
+    uint32_t postboot_raw_mask;  /**< Raw 32-bit post-boot LP_STATUS payload (e.g. 0x8000001B) */
     bool pb_cpu_reg;             /**< Post-boot LP CPU registers test bit */
     bool pb_cpu_csr;             /**< Post-boot LP CSR registers test bit */
     bool pb_ram_march_x;         /**< Post-boot LP SRAM full March-X bit */
-    bool pb_ram_abraham;         /**< Post-boot LP SRAM full Abraham bit */
     bool pb_flash_crc;           /**< Post-boot LP Flash IEEE 802.3 CRC32 bit */
 
     bool runtime_all_pass;       /**< true if latest runtime LP_STATUS mask has all bits set */
-    uint32_t runtime_raw_mask;   /**< Latest 32-bit runtime LP_STATUS payload (e.g. 0x40000067) */
+    uint32_t runtime_raw_mask;   /**< Latest 32-bit runtime LP_STATUS payload (e.g. 0x40000027) */
     bool rt_cpu_reg;             /**< Runtime LP CPU registers test bit */
     bool rt_cpu_csr;             /**< Runtime LP CSR registers test bit */
     bool rt_ram_march_a;         /**< Runtime LP SRAM windowed March-A bit */
-    bool rt_ram_abraham;         /**< Runtime LP SRAM windowed Abraham bit */
     bool rt_stack_canary;        /**< Runtime LP stack sentinel canary bit */
 } app_lp_bist_telemetry_t;
 

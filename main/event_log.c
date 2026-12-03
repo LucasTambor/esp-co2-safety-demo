@@ -54,12 +54,10 @@ typedef enum {
     TEST_ID_LP_PB_CPU = 0,
     TEST_ID_LP_PB_CSR,
     TEST_ID_LP_PB_MARCH,
-    TEST_ID_LP_PB_ABR,
     TEST_ID_LP_PB_CRC,
     TEST_ID_LP_RT_REG,
     TEST_ID_LP_RT_CSR,
     TEST_ID_LP_RT_MAR,
-    TEST_ID_LP_RT_ABR,
     TEST_ID_LP_RT_STK,
     TEST_ID_HP_CPU,
     TEST_ID_HP_CSR,
@@ -322,11 +320,10 @@ static void observe_failed_tests(const app_telemetry_t *tel)
         if (!tel->lp_bist.pb_cpu_reg)     { pb_fail |= (1U << 0); }
         if (!tel->lp_bist.pb_cpu_csr)     { pb_fail |= (1U << 1); }
         if (!tel->lp_bist.pb_ram_march_x) { pb_fail |= (1U << 2); }
-        if (!tel->lp_bist.pb_ram_abraham) { pb_fail |= (1U << 3); }
-        if (!tel->lp_bist.pb_flash_crc)   { pb_fail |= (1U << 4); }
+        if (!tel->lp_bist.pb_flash_crc)   { pb_fail |= (1U << 3); }
 
         uint8_t pb_rising = (uint8_t)(pb_fail & (uint8_t)~s_obs.prev_pb_fail_mask);
-        for (uint8_t bit = 0U; bit < 5U; bit++) {
+        for (uint8_t bit = 0U; bit < 4U; bit++) {
             if ((pb_rising & (1U << bit)) != 0U) {
                 ring_push(EVT_KIND_TEST_FAIL, (uint8_t)(TEST_ID_LP_PB_CPU + bit), 0U, 0U, true);
             }
@@ -339,11 +336,10 @@ static void observe_failed_tests(const app_telemetry_t *tel)
         if (!tel->lp_bist.rt_cpu_reg)      { rt_fail |= (1U << 0); }
         if (!tel->lp_bist.rt_cpu_csr)      { rt_fail |= (1U << 1); }
         if (!tel->lp_bist.rt_ram_march_a)  { rt_fail |= (1U << 2); }
-        if (!tel->lp_bist.rt_ram_abraham)  { rt_fail |= (1U << 3); }
-        if (!tel->lp_bist.rt_stack_canary) { rt_fail |= (1U << 4); }
+        if (!tel->lp_bist.rt_stack_canary) { rt_fail |= (1U << 3); }
 
         uint8_t rt_rising = (uint8_t)(rt_fail & (uint8_t)~s_obs.prev_rt_fail_mask);
-        for (uint8_t bit = 0U; bit < 5U; bit++) {
+        for (uint8_t bit = 0U; bit < 4U; bit++) {
             if ((rt_rising & (1U << bit)) != 0U) {
                 ring_push(EVT_KIND_TEST_FAIL, (uint8_t)(TEST_ID_LP_RT_REG + bit), 0U, 0U, true);
             }
@@ -633,12 +629,10 @@ static const char *test_id_short_str(uint8_t code)
         [TEST_ID_LP_PB_CPU]   = "LP-PB CPU",
         [TEST_ID_LP_PB_CSR]   = "LP-PB CSR",
         [TEST_ID_LP_PB_MARCH] = "LP-PB MARCH",
-        [TEST_ID_LP_PB_ABR]   = "LP-PB ABR",
         [TEST_ID_LP_PB_CRC]   = "LP-PB CRC",
         [TEST_ID_LP_RT_REG]   = "LP-RT REG",
         [TEST_ID_LP_RT_CSR]   = "LP-RT CSR",
         [TEST_ID_LP_RT_MAR]   = "LP-RT MAR",
-        [TEST_ID_LP_RT_ABR]   = "LP-RT ABR",
         [TEST_ID_LP_RT_STK]   = "LP-RT STK",
         [TEST_ID_HP_CPU]      = "HP CPU",
         [TEST_ID_HP_CSR]      = "HP CSR",
