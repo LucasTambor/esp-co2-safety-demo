@@ -1,9 +1,8 @@
 dependencies:
   idf: "=6.2"
   espressif/esp-bist:
-    version: "*"
+    version: "=2.0.0-rc.2"
     pre_release: true
-    override_path: "/home/tambor/projects/esp-bist"
   espressif/bme690:
     version: "^1.1.0"
   espressif/esp_sensairshuttle:
